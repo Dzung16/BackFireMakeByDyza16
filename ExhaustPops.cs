@@ -48,6 +48,10 @@ public class ExhaustPops : Script
     float glowR = 1f, glowG = 0.5f, glowB = 0.1f;
     int glowUntil = 0, glowHandle = 0;
     int ampSkipped = 0;
+    int cruiseStyle = 0;          // v3: rhythm of cruise pops, see CruiseGap
+    int cruiseBurst = 0;
+    int soundIndex = -1;          // v3: -1 = random pop, 0.. = always play that pop sound
+    readonly List<string> popNames = new List<string>();
     int lastVehHandle = 0;
 
     readonly Random rng = new Random();
@@ -64,7 +68,7 @@ public class ExhaustPops : Script
     int sel = 0;
     string status = "";
     int statusUntil = 0;
-    const int ItemCount = 19;
+    const int ItemCount = 21;
 
     public ExhaustPops()
     {
@@ -130,7 +134,9 @@ public class ExhaustPops : Script
             autoPops = s.GetValue("Main", "AutoPops", true);
             colorMode = s.GetValue("Effect", "ColorMode", 0);
             bigFlame = s.GetValue("Effect", "BigFlame", false);
+            soundIndex = s.GetValue("Sound", "PopIndex", -1);
             cruisePops = s.GetValue("Main", "CruisePops", false);
+            cruiseStyle = (int)Clamp(s.GetValue("Main", "CruiseStyle", 0), 0, 4);
             vi = s.GetValue("Menu", "Language", "vi").ToLowerInvariant() != "en";
             if (maxIntervalMs < minIntervalMs) maxIntervalMs = minIntervalMs;
         }
@@ -164,7 +170,9 @@ public class ExhaustPops : Script
             s.SetValue("Main", "AutoPops", autoPops);
             s.SetValue("Effect", "ColorMode", colorMode);
             s.SetValue("Effect", "BigFlame", bigFlame);
+            s.SetValue("Sound", "PopIndex", soundIndex);
             s.SetValue("Main", "CruisePops", cruisePops);
+            s.SetValue("Main", "CruiseStyle", cruiseStyle);
             s.SetValue("Menu", "Language", vi ? "vi" : "en");
             s.Save();
             Say(vi ? "Đã lưu" : "Saved");
@@ -186,16 +194,31 @@ public class ExhaustPops : Script
         if (setNames.Count > 0 && !setNames.Contains(soundSet)) soundSet = setNames[0];
     }
 
+    static int NumOf(string n)
+    {
+        int i = n.LastIndexOf('_'); int v;
+        return (i >= 0 && int.TryParse(n.Substring(i + 1), out v)) ? v : int.MaxValue;
+    }
+
     void LoadSet()
     {
         pops.Clear();
+        popNames.Clear();
         sub = null;
         ampSkipped = 0;
         try
         {
             string dir = Path.Combine(SoundRoot, soundSet);
             if (!Directory.Exists(dir)) return;
-            foreach (string f in Directory.GetFiles(dir, "*.wav"))
+            string[] files = Directory.GetFiles(dir, "*.wav");
+            Array.Sort(files, (x, y) =>
+            {
+                string nx = Path.GetFileNameWithoutExtension(x).ToUpperInvariant();
+                string ny = Path.GetFileNameWithoutExtension(y).ToUpperInvariant();
+                int c = NumOf(nx).CompareTo(NumOf(ny));
+                return c != 0 ? c : string.CompareOrdinal(nx, ny);
+            });
+            foreach (string f in files)
             {
                 string n = Path.GetFileNameWithoutExtension(f).ToUpperInvariant();
                 if (!n.StartsWith("EX_POP_")) continue;
@@ -203,12 +226,13 @@ public class ExhaustPops : Script
                 {
                     var sp = new System.Media.SoundPlayer(new MemoryStream(Amplify(File.ReadAllBytes(f), gain)));
                     sp.Load();
-                    if (n == "EX_POP_SUB") sub = sp; else pops.Add(sp);
+                    if (n == "EX_POP_SUB") sub = sp; else { pops.Add(sp); popNames.Add(n); }
                 }
                 catch { }
             }
         }
         catch { }
+        if (soundIndex >= pops.Count) soundIndex = -1;
     }
 
     // Scales 16-bit PCM samples by g with tanh saturation (drive). Higher g = louder/harder-clipped, up to full scale.
@@ -258,7 +282,7 @@ public class ExhaustPops : Script
         if (!playSound) return;
         try
         {
-            if (pops.Count > 0) pops[rng.Next(pops.Count)].Play();
+            if (pops.Count > 0) pops[(soundIndex >= 0 && soundIndex < pops.Count) ? soundIndex : rng.Next(pops.Count)].Play();
             if (playSub && sub != null) sub.Play(); // may cut the pop if the runtime has only one audio channel
         }
         catch
@@ -323,12 +347,34 @@ public class ExhaustPops : Script
         if (!strong && !auto && !cruise) return;
 
         if (now < nextPopTime) return;
-        nextPopTime = (strong || cruise) ? now + rng.Next(minIntervalMs, maxIntervalMs + 1)
+        int gap = rng.Next(minIntervalMs, maxIntervalMs + 1);
+        if (cruise && !strong) gap = CruiseGap(gas);
+        nextPopTime = (strong || cruise) ? now + gap
                              : now + rng.Next(minIntervalMs * 3, maxIntervalMs * 5 + 1);
 
         if (shiftPopsLeft > 0) shiftPopsLeft--;
         Flames(v);
         Pop();
+    }
+
+    // Rhythm for cruise pops: 0 continuous, 1 steady beat, 2 bursts of 3 then pause, 3 crackle (random with pauses), 4 follows throttle
+    int CruiseGap(float gas)
+    {
+        int mid = (minIntervalMs + maxIntervalMs) / 2;
+        switch (cruiseStyle)
+        {
+            case 1: return mid;
+            case 2:
+                cruiseBurst = (cruiseBurst + 1) % 3;
+                return cruiseBurst == 0 ? rng.Next(300, 501) : rng.Next(minIntervalMs, minIntervalMs + 31);
+            case 3:
+                int g = rng.Next(minIntervalMs, maxIntervalMs + 1);
+                return rng.Next(100) < 20 ? g + rng.Next(150, 400) : g;
+            case 4:
+                float slow = maxIntervalMs * 2f;
+                return (int)(slow - (slow - minIntervalMs) * Clamp(gas, 0f, 1f));
+            default: return rng.Next(minIntervalMs, maxIntervalMs + 1);
+        }
     }
 
     void Flames(Vehicle v)
@@ -381,10 +427,10 @@ public class ExhaustPops : Script
 
     void Burst(Vehicle v, Vector3 off)
     {
-        float sc = bigFlame ? flameScale * 2f : flameScale;
+        float sc = bigFlame ? flameScale * 1.5f : flameScale;
         glowOffs.Add(off);
         glowHandle = v.Handle;
-        glowUntil = Game.GameTime + 120;
+        glowUntil = Game.GameTime + 100;
         for (int i = 0; i < flameBursts; i++)
         {
             Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
@@ -411,7 +457,7 @@ public class ExhaustPops : Script
         {
             Vector3 w = v.GetOffsetPosition(o);
             Function.Call(Hash.DRAW_LIGHT_WITH_RANGE, w.X, w.Y, w.Z,
-                (int)(glowR * 255f), (int)(glowG * 255f), (int)(glowB * 255f), bigFlame ? 6f : 3.5f, 8f);
+                (int)(glowR * 255f), (int)(glowG * 255f), (int)(glowB * 255f), 1.6f, 0.9f * Math.Max(0f, (glowUntil - Game.GameTime) / 100f));
         }
     }
 
@@ -460,6 +506,7 @@ public class ExhaustPops : Script
                     i = (i + d + setNames.Count) % setNames.Count;
                     soundSet = setNames[i];
                     LoadSet();
+                    Pop(); // preview
                 }
                 break;
             case 4: inputThreshold = Clamp(inputThreshold + 0.1f * d, 0.1f, 1f); break;
@@ -488,6 +535,15 @@ public class ExhaustPops : Script
             case 16: bigFlame = !bigFlame; break;
             case 17: cruisePops = !cruisePops; break;
             case 18:
+                if (pops.Count > 0)
+                {
+                    int total = pops.Count + 1; // -1 (random) .. Count-1
+                    soundIndex = ((soundIndex + 1 + d) % total + total) % total - 1;
+                    Pop(); // preview
+                }
+                break;
+            case 19: cruiseStyle = (cruiseStyle + d + 5) % 5; break;
+            case 20:
                 SaveConfig();
                 break;
         }
@@ -524,6 +580,11 @@ public class ExhaustPops : Script
             case 15: return (vi ? "Ngôn ngữ: Tiếng Việt" : "Language: English");
             case 16: return (vi ? "Lửa lớn: " : "Big flame: ") + (bigFlame ? on : off);
             case 17: return (vi ? "Nổ liên tục khi chạy: " : "Cruise pops (always): ") + (cruisePops ? on : off);
+            case 19:
+                string[] sv = { "Liên tục", "Nhịp đều", "Chùm 3 tiếng rồi nghỉ", "Lách tách (ngẫu nhiên)", "Theo ga" };
+                string[] se = { "Continuous", "Steady beat", "Bursts of 3", "Crackle (random)", "Follow throttle" };
+                return (vi ? "Kiểu nổ liên tục: " : "Cruise rhythm: ") + (vi ? sv[cruiseStyle] : se[cruiseStyle]);
+            case 18: return (vi ? "Chọn tiếng nổ: " : "Pop sound: ") + (soundIndex >= 0 && soundIndex < popNames.Count ? popNames[soundIndex] + " (" + (soundIndex + 1) + "/" + pops.Count + ")" : (vi ? "Ngẫu nhiên" : "Random"));
             default: return vi ? "[ Lưu cài đặt ]" : "[ Save to ini ]";
         }
     }
