@@ -48,8 +48,15 @@ public class ExhaustPops : Script
     float glowR = 1f, glowG = 0.5f, glowB = 0.1f;
     int glowUntil = 0, glowHandle = 0;
     int ampSkipped = 0;
+    int flameFx = 0;              // v3: 0 veh_backfire, 1 veh_nitrous, 2 exp_grd_flare (experimental, for colour tint)
+    bool glow = false;            // coloured light at exhaust; OFF by default because it made the screen flicker
+    static readonly string[] FxNames = { "veh_backfire", "veh_nitrous", "exp_grd_flare" };
     int cruiseStyle = 0;          // v3: rhythm of cruise pops, see CruiseGap
     int cruiseBurst = 0;
+    int volleyMode = 0;           // v3: 0 off, 1 every 3-4 s, 2 every 6-7 s, 3 every 3-7 s: a short volley of pops
+    int volleyLeft = 0;
+    int nextVolleyTime = 0;
+    int tripIndex = -1;           // v3: pop sound picked for the current drive (soundIndex == -2)
     int soundIndex = -1;          // v3: -1 = random pop, 0.. = always play that pop sound
     readonly List<string> popNames = new List<string>();
     int lastVehHandle = 0;
@@ -68,7 +75,7 @@ public class ExhaustPops : Script
     int sel = 0;
     string status = "";
     int statusUntil = 0;
-    const int ItemCount = 21;
+    const int ItemCount = 23;
 
     public ExhaustPops()
     {
@@ -136,6 +143,9 @@ public class ExhaustPops : Script
             bigFlame = s.GetValue("Effect", "BigFlame", false);
             soundIndex = s.GetValue("Sound", "PopIndex", -1);
             cruisePops = s.GetValue("Main", "CruisePops", false);
+            flameFx = (int)Clamp(s.GetValue("Effect", "FlameFx", 0), 0, 2);
+            volleyMode = (int)Clamp(s.GetValue("Main", "VolleyMode", 0), 0, 3);
+            glow = s.GetValue("Effect", "Glow", false);
             cruiseStyle = (int)Clamp(s.GetValue("Main", "CruiseStyle", 0), 0, 4);
             vi = s.GetValue("Menu", "Language", "vi").ToLowerInvariant() != "en";
             if (maxIntervalMs < minIntervalMs) maxIntervalMs = minIntervalMs;
@@ -172,6 +182,9 @@ public class ExhaustPops : Script
             s.SetValue("Effect", "BigFlame", bigFlame);
             s.SetValue("Sound", "PopIndex", soundIndex);
             s.SetValue("Main", "CruisePops", cruisePops);
+            s.SetValue("Effect", "FlameFx", flameFx);
+            s.SetValue("Main", "VolleyMode", volleyMode);
+            s.SetValue("Effect", "Glow", glow);
             s.SetValue("Main", "CruiseStyle", cruiseStyle);
             s.SetValue("Menu", "Language", vi ? "vi" : "en");
             s.Save();
@@ -282,7 +295,7 @@ public class ExhaustPops : Script
         if (!playSound) return;
         try
         {
-            if (pops.Count > 0) pops[(soundIndex >= 0 && soundIndex < pops.Count) ? soundIndex : rng.Next(pops.Count)].Play();
+            if (pops.Count > 0) pops[(soundIndex >= 0 && soundIndex < pops.Count) ? soundIndex : ((soundIndex == -2 && tripIndex >= 0 && tripIndex < pops.Count) ? tripIndex : rng.Next(pops.Count))].Play();
             if (playSub && sub != null) sub.Play(); // may cut the pop if the runtime has only one audio channel
         }
         catch
@@ -305,7 +318,7 @@ public class ExhaustPops : Script
 
         if (!enabled) return;
         Ped p = Game.Player.Character;
-        if (p == null || !p.Exists() || !p.IsInVehicle()) return;
+        if (p == null || !p.Exists() || !p.IsInVehicle()) { lastVehHandle = 0; return; }
         Vehicle v = p.CurrentVehicle;
         if (v == null || !v.Exists() || v.Driver != p || !v.IsEngineRunning) return;
 
@@ -314,6 +327,8 @@ public class ExhaustPops : Script
         {
             lastVehHandle = v.Handle;
             lastGas = 0f; lastGear = 0; lastRpm = 0f; liftUntil = 0; shiftPopsLeft = 0;
+            volleyLeft = 0; nextVolleyTime = Game.GameTime + NextVolleyDelay();
+            tripIndex = pops.Count > 0 ? rng.Next(pops.Count) : -1; // new random pop sound each time you get in a vehicle
         }
         DrawGlow(v);
 
@@ -344,36 +359,61 @@ public class ExhaustPops : Script
         bool auto = autoPops && gas < 0.3f && v.Speed >= liftMinSpeed && v.CurrentRPM >= liftMinRpm;
         // cruise pops: pop continuously while the vehicle is moving (no gas/brake/RPM/gear conditions)
         bool cruise = cruisePops && v.Speed >= Math.Max(minSpeed, 1f);
-        if (!strong && !auto && !cruise) return;
+        // volley pops: every few seconds while moving, a short run of 3-6 pops
+        bool volley = false;
+        if (volleyMode > 0 && v.Speed >= Math.Max(minSpeed, 1f))
+        {
+            if (volleyLeft > 0) volley = true;
+            else if (now >= nextVolleyTime)
+            {
+                volleyLeft = rng.Next(3, 7);
+                nextVolleyTime = now + NextVolleyDelay();
+                volley = true;
+            }
+        }
+        if (!strong && !auto && !cruise && !volley) return;
 
         if (now < nextPopTime) return;
         int gap = rng.Next(minIntervalMs, maxIntervalMs + 1);
-        if (cruise && !strong) gap = CruiseGap(gas);
-        nextPopTime = (strong || cruise) ? now + gap
+        if (cruise) gap = CruiseGap(gas);
+        else if (volley) gap = rng.Next(minIntervalMs, maxIntervalMs + 1);
+        nextPopTime = (strong || cruise || volley) ? now + gap
                              : now + rng.Next(minIntervalMs * 3, maxIntervalMs * 5 + 1);
 
         if (shiftPopsLeft > 0) shiftPopsLeft--;
+        if (volleyLeft > 0) volleyLeft--;
         Flames(v);
         Pop();
     }
 
-    // Rhythm for cruise pops: 0 continuous, 1 steady beat, 2 bursts of 3 then pause, 3 crackle (random with pauses), 4 follows throttle
+    // delay (ms) until the next volley, by preset
+    int NextVolleyDelay()
+    {
+        switch (volleyMode)
+        {
+            case 1: return rng.Next(3000, 4001);
+            case 2: return rng.Next(6000, 7001);
+            default: return rng.Next(3000, 7001);
+        }
+    }
+
+    // Rhythm for cruise pops (timings are deliberately far apart so each style sounds different):
+    // 0 rapid machine-gun, 1 steady slow beat, 2 bursts of 3 then pause, 3 crackle (random with long pauses), 4 follows throttle
     int CruiseGap(float gas)
     {
-        int mid = (minIntervalMs + maxIntervalMs) / 2;
+        int fast = minIntervalMs;
+        int slow = Math.Max(maxIntervalMs * 3, 250);
         switch (cruiseStyle)
         {
-            case 1: return mid;
+            case 1: return slow;
             case 2:
                 cruiseBurst = (cruiseBurst + 1) % 3;
-                return cruiseBurst == 0 ? rng.Next(300, 501) : rng.Next(minIntervalMs, minIntervalMs + 31);
+                return cruiseBurst == 0 ? rng.Next(450, 750) : fast;
             case 3:
-                int g = rng.Next(minIntervalMs, maxIntervalMs + 1);
-                return rng.Next(100) < 20 ? g + rng.Next(150, 400) : g;
+                return rng.Next(100) < 30 ? rng.Next(300, 700) : rng.Next(fast, maxIntervalMs * 2 + 1);
             case 4:
-                float slow = maxIntervalMs * 2f;
-                return (int)(slow - (slow - minIntervalMs) * Clamp(gas, 0f, 1f));
-            default: return rng.Next(minIntervalMs, maxIntervalMs + 1);
+                return (int)(slow - (slow - fast) * Clamp(gas, 0f, 1f));
+            default: return rng.Next(fast, fast + 31);
         }
     }
 
@@ -444,7 +484,7 @@ public class ExhaustPops : Script
                 Function.Call(Hash.SET_PARTICLE_FX_NON_LOOPED_COLOUR, r, g, b);
             }
             Function.Call(Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY,
-                "veh_backfire", v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
+                FxNames[flameFx], v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
         }
     }
 
@@ -452,7 +492,7 @@ public class ExhaustPops : Script
     // even if the veh_backfire particle ignores the tint.
     void DrawGlow(Vehicle v)
     {
-        if (colorMode <= 0 || Game.GameTime >= glowUntil || glowHandle != v.Handle) return;
+        if (!glow || colorMode <= 0 || Game.GameTime >= glowUntil || glowHandle != v.Handle) return;
         foreach (Vector3 o in glowOffs)
         {
             Vector3 w = v.GetOffsetPosition(o);
@@ -537,13 +577,15 @@ public class ExhaustPops : Script
             case 18:
                 if (pops.Count > 0)
                 {
-                    int total = pops.Count + 1; // -1 (random) .. Count-1
-                    soundIndex = ((soundIndex + 1 + d) % total + total) % total - 1;
+                    int total = pops.Count + 2; // -2 (random per drive), -1 (random per pop), 0 .. Count-1
+                    soundIndex = ((soundIndex + 2 + d) % total + total) % total - 2;
                     Pop(); // preview
                 }
                 break;
             case 19: cruiseStyle = (cruiseStyle + d + 5) % 5; break;
-            case 20:
+            case 20: flameFx = (flameFx + d + 3) % 3; break;
+            case 21: volleyMode = (volleyMode + d + 4) % 4; break;
+            case 22:
                 SaveConfig();
                 break;
         }
@@ -575,23 +617,31 @@ public class ExhaustPops : Script
             case 13:
                 string[] cv = { "Mặc định (cam)", "Xanh dương", "Tím", "Xanh lá", "Đỏ", "Hồng", "Xanh ngọc", "Trắng", "Cầu vồng", "Ngẫu nhiên" };
                 string[] ce = { "Default (orange)", "Blue", "Purple", "Green", "Red", "Pink", "Cyan", "White", "Rainbow", "Random" };
-                return (vi ? "Màu lửa: " : "Flame colour: ") + (vi ? cv[colorMode] : ce[colorMode]);
+                return (vi ? "Màu lửa: " : "Flame colour: ") + (vi ? cv[colorMode] : ce[colorMode]) + (colorMode > 0 && flameFx == 0 ? (vi ? " (veh_backfire không ăn màu)" : " (veh_backfire ignores colour)") : "");
             case 14: return (vi ? "Tự nổ khi đang chạy: " : "Auto pops while driving: ") + (autoPops ? on : off);
             case 15: return (vi ? "Ngôn ngữ: Tiếng Việt" : "Language: English");
             case 16: return (vi ? "Lửa lớn: " : "Big flame: ") + (bigFlame ? on : off);
             case 17: return (vi ? "Nổ liên tục khi chạy: " : "Cruise pops (always): ") + (cruisePops ? on : off);
+            case 21:
+                string[] vv = { "TẮT", "3-4 giây/đợt", "6-7 giây/đợt", "3-7 giây/đợt" };
+                string[] ve = { "OFF", "every 3-4 s", "every 6-7 s", "every 3-7 s" };
+                return (vi ? "Nổ từng đợt: " : "Volley pops: ") + (vi ? vv[volleyMode] : ve[volleyMode]);
+            case 20:
+                string[] fv = { "Mặc định (veh_backfire)", "Thử: veh_nitrous", "Thử: exp_grd_flare" };
+                string[] fe = { "Default (veh_backfire)", "Test: veh_nitrous", "Test: exp_grd_flare" };
+                return (vi ? "Hiệu ứng lửa: " : "Flame effect: ") + (vi ? fv[flameFx] : fe[flameFx]);
             case 19:
                 string[] sv = { "Liên tục", "Nhịp đều", "Chùm 3 tiếng rồi nghỉ", "Lách tách (ngẫu nhiên)", "Theo ga" };
                 string[] se = { "Continuous", "Steady beat", "Bursts of 3", "Crackle (random)", "Follow throttle" };
                 return (vi ? "Kiểu nổ liên tục: " : "Cruise rhythm: ") + (vi ? sv[cruiseStyle] : se[cruiseStyle]);
-            case 18: return (vi ? "Chọn tiếng nổ: " : "Pop sound: ") + (soundIndex >= 0 && soundIndex < popNames.Count ? popNames[soundIndex] + " (" + (soundIndex + 1) + "/" + pops.Count + ")" : (vi ? "Ngẫu nhiên" : "Random"));
+            case 18: return (vi ? "Chọn tiếng nổ: " : "Pop sound: ") + (soundIndex >= 0 && soundIndex < popNames.Count ? popNames[soundIndex] + " (" + (soundIndex + 1) + "/" + pops.Count + ")" : (soundIndex == -2 ? (vi ? "Ngẫu nhiên mỗi lần lên xe" : "Random each drive") : (vi ? "Ngẫu nhiên" : "Random")));
             default: return vi ? "[ Lưu cài đặt ]" : "[ Save to ini ]";
         }
     }
 
     void DrawMenu()
     {
-        float x = 0.22f, w = 0.36f, y0 = 0.18f, rowH = 0.034f;
+        float x = 0.22f, w = 0.36f, y0 = 0.06f, rowH = 0.036f;
         Rect(x, y0 + (ItemCount + 1) * rowH / 2f - rowH / 2f, w, (ItemCount + 2) * rowH, 0, 0, 0, 170);
         Text((vi ? "NỔ PÔ" : "EXHAUST POPS") + "  -  Dyza16", x - w / 2f + 0.01f, y0 - 0.012f, 0.5f, 255, 255, 255);
         for (int i = 0; i < ItemCount; i++)
