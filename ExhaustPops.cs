@@ -1,0 +1,337 @@
+// ExhaustPops.cs v2 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME
+// Trigger: hold throttle + brake together while driving -> random EX_POP_n.wav (+ EX_POP_SUB.wav) + backfire flames.
+// Sound layout is the same as TurboFix:  scripts\ExhaustPops\Sounds\<SetName>\EX_POP_0.wav ... EX_POP_SUB.wav
+// Menu: open/close with a keyboard key (OpenKey in the .ini, default F7). Arrows + Enter/Back, or D-pad + A/B.
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Windows.Forms;
+using System.IO;
+using GTA;
+using GTA.Math;
+using GTA.Native;
+
+public class ExhaustPops : Script
+{
+    const string IniPath = @"scripts\ExhaustPops.ini";
+    const string SoundRoot = @"scripts\ExhaustPops\Sounds";
+
+    // ---- settings (saved by the menu) ----
+    bool enabled = true;
+    bool playSound = true;
+    bool playSub = true;
+    string soundSet = "Default";
+    float minSpeed = 0f;
+    float inputThreshold = 0.5f;
+    int minIntervalMs = 90;
+    int maxIntervalMs = 260;
+    float flameScale = 1.0f;
+    float rotZ = 0f;
+    Keys openKey = Keys.F7;
+    bool vi = true; // menu language: true = Tiếng Việt, false = English
+
+    readonly Random rng = new Random();
+    readonly List<string> setNames = new List<string>();
+    readonly List<System.Media.SoundPlayer> pops = new List<System.Media.SoundPlayer>();
+    System.Media.SoundPlayer sub = null;
+    int nextPopTime = 0;
+    bool fxLoaded = false;
+
+    // ---- menu ----
+    bool menuOpen = false;
+    int sel = 0;
+    string status = "";
+    int statusUntil = 0;
+    const int ItemCount = 11;
+
+    public ExhaustPops()
+    {
+        LoadConfig();
+        ScanSets();
+        LoadSet();
+        Tick += OnTick;
+        KeyDown += OnKeyDown;
+    }
+
+    void OnKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.KeyCode == openKey)
+        {
+            menuOpen = !menuOpen;
+            if (menuOpen) ScanSets();
+            return;
+        }
+        if (!menuOpen) return;
+        switch (e.KeyCode)
+        {
+            case Keys.Down: sel = (sel + 1) % ItemCount; break;
+            case Keys.Up: sel = (sel + ItemCount - 1) % ItemCount; break;
+            case Keys.Left: Change(-1); break;
+            case Keys.Right:
+            case Keys.Enter: Change(+1); break;
+            case Keys.Back:
+            case Keys.Escape: menuOpen = false; break;
+        }
+    }
+
+    // ------------------------------------------------------------------ config
+    void LoadConfig()
+    {
+        try
+        {
+            ScriptSettings s = ScriptSettings.Load(IniPath);
+            enabled = s.GetValue("Main", "Enabled", true);
+            minSpeed = s.GetValue("Main", "MinSpeed", 0f);
+            inputThreshold = s.GetValue("Main", "InputThreshold", 0.5f);
+            minIntervalMs = s.GetValue("Main", "MinIntervalMs", 90);
+            maxIntervalMs = s.GetValue("Main", "MaxIntervalMs", 260);
+            flameScale = s.GetValue("Effect", "FlameScale", 1.0f);
+            rotZ = s.GetValue("Effect", "RotZ", 0f);
+            playSound = s.GetValue("Sound", "Enabled", true);
+            playSub = s.GetValue("Sound", "PlaySub", true);
+            soundSet = s.GetValue("Sound", "Set", "Default");
+            openKey = s.GetValue("Menu", "OpenKey", Keys.F7);
+            vi = s.GetValue("Menu", "Language", "vi").ToLowerInvariant() != "en";
+            if (maxIntervalMs < minIntervalMs) maxIntervalMs = minIntervalMs;
+        }
+        catch { }
+    }
+
+    void SaveConfig()
+    {
+        try
+        {
+            ScriptSettings s = ScriptSettings.Load(IniPath);
+            s.SetValue("Main", "Enabled", enabled);
+            s.SetValue("Main", "MinSpeed", minSpeed);
+            s.SetValue("Main", "InputThreshold", inputThreshold);
+            s.SetValue("Main", "MinIntervalMs", minIntervalMs);
+            s.SetValue("Main", "MaxIntervalMs", maxIntervalMs);
+            s.SetValue("Effect", "FlameScale", flameScale);
+            s.SetValue("Effect", "RotZ", rotZ);
+            s.SetValue("Sound", "Enabled", playSound);
+            s.SetValue("Sound", "PlaySub", playSub);
+            s.SetValue("Sound", "Set", soundSet);
+            s.SetValue("Menu", "OpenKey", openKey);
+            s.SetValue("Menu", "Language", vi ? "vi" : "en");
+            s.Save();
+            Say(vi ? "Đã lưu" : "Saved");
+        }
+        catch { Say(vi ? "Lưu thất bại" : "Save failed"); }
+    }
+
+    // ------------------------------------------------------------------ sounds
+    void ScanSets()
+    {
+        setNames.Clear();
+        try
+        {
+            if (Directory.Exists(SoundRoot))
+                foreach (string d in Directory.GetDirectories(SoundRoot))
+                    setNames.Add(Path.GetFileName(d));
+        }
+        catch { }
+        if (setNames.Count > 0 && !setNames.Contains(soundSet)) soundSet = setNames[0];
+    }
+
+    void LoadSet()
+    {
+        pops.Clear();
+        sub = null;
+        try
+        {
+            string dir = Path.Combine(SoundRoot, soundSet);
+            if (!Directory.Exists(dir)) return;
+            foreach (string f in Directory.GetFiles(dir, "*.wav"))
+            {
+                string n = Path.GetFileNameWithoutExtension(f).ToUpperInvariant();
+                if (!n.StartsWith("EX_POP_")) continue;
+                try
+                {
+                    var sp = new System.Media.SoundPlayer(f);
+                    sp.Load();
+                    if (n == "EX_POP_SUB") sub = sp; else pops.Add(sp);
+                }
+                catch { }
+            }
+        }
+        catch { }
+    }
+
+    void Pop()
+    {
+        if (!playSound) return;
+        try
+        {
+            if (pops.Count > 0) pops[rng.Next(pops.Count)].Play();
+            if (playSub && sub != null) sub.Play(); // may cut the pop if the runtime has only one audio channel
+        }
+        catch
+        {
+            if (!audioErrorShown)
+            {
+                audioErrorShown = true;
+                GTA.UI.Screen.ShowSubtitle((vi ? "ExhaustPops: không phát được âm thanh (chỉ có lửa)" : "ExhaustPops: audio playback failed (flames only)"), 5000);
+            }
+        }
+    }
+
+    bool audioErrorShown = false;
+
+    // ------------------------------------------------------------------ main loop
+    void OnTick(object sender, EventArgs e)
+    {
+        HandleMenu();
+        if (menuOpen) DrawMenu();
+
+        if (!enabled) return;
+        Ped p = Game.Player.Character;
+        if (p == null || !p.Exists() || !p.IsInVehicle()) return;
+        Vehicle v = p.CurrentVehicle;
+        if (v == null || !v.Exists() || v.Driver != p || !v.IsEngineRunning) return;
+
+        // 71 = INPUT_VEH_ACCELERATE, 72 = INPUT_VEH_BRAKE
+        float gas = Function.Call<float>(Hash.GET_CONTROL_NORMAL, 0, 71);
+        float brake = Function.Call<float>(Hash.GET_CONTROL_NORMAL, 0, 72);
+        if (gas < inputThreshold || brake < inputThreshold) return;
+        if (v.Speed < minSpeed) return;
+
+        int now = Game.GameTime;
+        if (now < nextPopTime) return;
+        nextPopTime = now + rng.Next(minIntervalMs, maxIntervalMs + 1);
+
+        Flames(v);
+        Pop();
+    }
+
+    void Flames(Vehicle v)
+    {
+        if (!fxLoaded)
+        {
+            Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
+            if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core")) return;
+            fxLoaded = true;
+        }
+        string[] bones = { "exhaust", "exhaust_2", "exhaust_3", "exhaust_4" };
+        foreach (string name in bones)
+        {
+            int idx = Function.Call<int>(Hash.GET_ENTITY_BONE_INDEX_BY_NAME, v.Handle, name);
+            if (idx == -1) continue;
+            Vector3 world = Function.Call<Vector3>(Hash.GET_WORLD_POSITION_OF_ENTITY_BONE, v.Handle, idx);
+            Vector3 off = v.GetPositionOffset(world);
+            Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
+            Function.Call(Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY,
+                "veh_backfire", v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, flameScale, false, false, false);
+        }
+    }
+
+    // ------------------------------------------------------------------ menu
+    bool JustPressed(int control)
+    {
+        return Function.Call<bool>(Hash.IS_DISABLED_CONTROL_JUST_PRESSED, 0, control);
+    }
+
+    void Say(string s) { status = s; statusUntil = Game.GameTime + 2000; }
+
+    void HandleMenu()
+    {
+        if (!menuOpen) return;
+
+        // block game actions that share the D-pad / face buttons while the menu is open
+        int[] block = { 172, 173, 174, 175, 176, 177, 24, 25, 22, 23, 51, 52, 85, 99, 100 };
+        foreach (int c in block)
+            Function.Call(Hash.DISABLE_CONTROL_ACTION, 0, c, true);
+
+        if (JustPressed(173)) sel = (sel + 1) % ItemCount;          // D-pad down
+        else if (JustPressed(172)) sel = (sel + ItemCount - 1) % ItemCount; // D-pad up
+        else if (JustPressed(174)) Change(-1);                      // D-pad left
+        else if (JustPressed(175) || JustPressed(176)) Change(+1);  // D-pad right / A
+        else if (JustPressed(177)) menuOpen = false;                // B
+    }
+
+    void Change(int d)
+    {
+        switch (sel)
+        {
+            case 0: enabled = !enabled; break;
+            case 1: playSound = !playSound; break;
+            case 2: playSub = !playSub; break;
+            case 3:
+                if (setNames.Count > 0)
+                {
+                    int i = setNames.IndexOf(soundSet);
+                    i = (i + d + setNames.Count) % setNames.Count;
+                    soundSet = setNames[i];
+                    LoadSet();
+                }
+                break;
+            case 4: inputThreshold = Clamp(inputThreshold + 0.1f * d, 0.1f, 1f); break;
+            case 5: minSpeed = Clamp(minSpeed + 2f * d, 0f, 60f); break;
+            case 6:
+                minIntervalMs = (int)Clamp(minIntervalMs + 20 * d, 30, 1000);
+                if (maxIntervalMs < minIntervalMs) maxIntervalMs = minIntervalMs;
+                break;
+            case 7:
+                maxIntervalMs = (int)Clamp(maxIntervalMs + 20 * d, 30, 1500);
+                if (minIntervalMs > maxIntervalMs) minIntervalMs = maxIntervalMs;
+                break;
+            case 8: flameScale = Clamp(flameScale + 0.25f * d, 0.25f, 4f); break;
+            case 9: vi = !vi; break;
+            case 10:
+                SaveConfig();
+                break;
+        }
+    }
+
+    static float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+    string Label(int i)
+    {
+        string on = vi ? "BẬT" : "ON", off = vi ? "TẮT" : "OFF";
+        switch (i)
+        {
+            case 0: return (vi ? "Nổ pô: " : "Exhaust pops: ") + (enabled ? on : off);
+            case 1: return (vi ? "Âm thanh: " : "Sound: ") + (playSound ? on : off);
+            case 2: return (vi ? "Âm thanh phụ (SUB): " : "Sub sound: ") + (playSub ? on : off);
+            case 3: return (vi ? "Bộ âm thanh: " : "Sound set: ") + soundSet + " (" + pops.Count + (vi ? " tiếng nổ" : " pops") + (sub != null ? " + SUB" : "") + ")";
+            case 4: return (vi ? "Ngưỡng ga/phanh: " : "Throttle/brake threshold: ") + inputThreshold.ToString("0.0");
+            case 5: return (vi ? "Tốc độ tối thiểu (m/s): " : "Min speed (m/s): ") + minSpeed.ToString("0");
+            case 6: return (vi ? "Khoảng cách nổ tối thiểu (ms): " : "Min interval (ms): ") + minIntervalMs;
+            case 7: return (vi ? "Khoảng cách nổ tối đa (ms): " : "Max interval (ms): ") + maxIntervalMs;
+            case 8: return (vi ? "Kích thước lửa: " : "Flame size: ") + flameScale.ToString("0.00");
+            case 9: return (vi ? "Ngôn ngữ: Tiếng Việt" : "Language: English");
+            default: return vi ? "[ Lưu cài đặt ]" : "[ Save to ini ]";
+        }
+    }
+
+    void DrawMenu()
+    {
+        float x = 0.22f, w = 0.36f, y0 = 0.18f, rowH = 0.04f;
+        Rect(x, y0 + (ItemCount + 1) * rowH / 2f - rowH / 2f, w, (ItemCount + 2) * rowH, 0, 0, 0, 170);
+        Text((vi ? "NỔ PÔ" : "EXHAUST POPS") + "  -  Dyza16", x - w / 2f + 0.01f, y0 - 0.012f, 0.5f, 255, 255, 255);
+        for (int i = 0; i < ItemCount; i++)
+        {
+            float cy = y0 + (i + 1) * rowH;
+            if (i == sel) Rect(x, cy + 0.015f, w - 0.01f, rowH - 0.004f, 255, 160, 0, 200);
+            Text(Label(i), x - w / 2f + 0.012f, cy, 0.38f, 255, 255, 255);
+        }
+        string hint = Game.GameTime < statusUntil ? status : (vi ? "Mũi tên/D-pad: chọn, đổi   Enter/A: đổi   Back/B: đóng" : "Arrows/D-pad: move, change   Enter/A: change   Back/B: close");
+        Text(hint, x - w / 2f + 0.012f, y0 + (ItemCount + 1) * rowH, 0.32f, 200, 200, 200);
+    }
+
+    void Rect(float cx, float cy, float w, float h, int r, int g, int b, int a)
+    {
+        Function.Call(Hash.DRAW_RECT, cx, cy, w, h, r, g, b, a);
+    }
+
+    void Text(string s, float x, float y, float scale, int r, int g, int b)
+    {
+        Function.Call(Hash.SET_TEXT_FONT, 4);
+        Function.Call(Hash.SET_TEXT_SCALE, scale, scale);
+        Function.Call(Hash.SET_TEXT_COLOUR, r, g, b, 255);
+        Function.Call(Hash.SET_TEXT_OUTLINE);
+        Function.Call(Hash.BEGIN_TEXT_COMMAND_DISPLAY_TEXT, "STRING");
+        Function.Call(Hash.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME, s);
+        Function.Call(Hash.END_TEXT_COMMAND_DISPLAY_TEXT, x, y, 0);
+    }
+}
