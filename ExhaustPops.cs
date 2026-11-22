@@ -1,4 +1,4 @@
-// ExhaustPops.cs v2 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME
+// ExhaustPops.cs v3 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME
 // Trigger: hold throttle + brake together while driving -> random EX_POP_n.wav (+ EX_POP_SUB.wav) + backfire flames.
 // Sound layout is the same as TurboFix:  scripts\ExhaustPops\Sounds\<SetName>\EX_POP_0.wav ... EX_POP_SUB.wav
 // Menu: open/close with a keyboard key (OpenKey in the .ini, default F7). Arrows + Enter/Back, or D-pad + A/B.
@@ -42,6 +42,13 @@ public class ExhaustPops : Script
     int lastGear = 0;
     float lastRpm = 0f;
     bool vi = true; // menu language: true = Tiếng Việt, false = English
+    bool bigFlame = false;        // v3: big flame (flame size x2)
+    bool cruisePops = false;      // v3: keep popping the whole time you drive
+    readonly List<Vector3> glowOffs = new List<Vector3>(); // v3: coloured light at exhaust (so colour is visible)
+    float glowR = 1f, glowG = 0.5f, glowB = 0.1f;
+    int glowUntil = 0, glowHandle = 0;
+    int ampSkipped = 0;
+    int lastVehHandle = 0;
 
     readonly Random rng = new Random();
     readonly List<string> setNames = new List<string>();
@@ -57,7 +64,7 @@ public class ExhaustPops : Script
     int sel = 0;
     string status = "";
     int statusUntil = 0;
-    const int ItemCount = 17;
+    const int ItemCount = 19;
 
     public ExhaustPops()
     {
@@ -122,6 +129,8 @@ public class ExhaustPops : Script
             shiftPops = s.GetValue("Main", "ShiftPops", true);
             autoPops = s.GetValue("Main", "AutoPops", true);
             colorMode = s.GetValue("Effect", "ColorMode", 0);
+            bigFlame = s.GetValue("Effect", "BigFlame", false);
+            cruisePops = s.GetValue("Main", "CruisePops", false);
             vi = s.GetValue("Menu", "Language", "vi").ToLowerInvariant() != "en";
             if (maxIntervalMs < minIntervalMs) maxIntervalMs = minIntervalMs;
         }
@@ -154,6 +163,8 @@ public class ExhaustPops : Script
             s.SetValue("Main", "ShiftPops", shiftPops);
             s.SetValue("Main", "AutoPops", autoPops);
             s.SetValue("Effect", "ColorMode", colorMode);
+            s.SetValue("Effect", "BigFlame", bigFlame);
+            s.SetValue("Main", "CruisePops", cruisePops);
             s.SetValue("Menu", "Language", vi ? "vi" : "en");
             s.Save();
             Say(vi ? "Đã lưu" : "Saved");
@@ -179,6 +190,7 @@ public class ExhaustPops : Script
     {
         pops.Clear();
         sub = null;
+        ampSkipped = 0;
         try
         {
             string dir = Path.Combine(SoundRoot, soundSet);
@@ -199,22 +211,30 @@ public class ExhaustPops : Script
         catch { }
     }
 
-    // Scales 16-bit PCM samples by g with soft saturation (tanh) so loud files get louder without hard clipping.
-    static byte[] Amplify(byte[] wav, float g)
+    // Scales 16-bit PCM samples by g with tanh saturation (drive). Higher g = louder/harder-clipped, up to full scale.
+    // Only 16-bit PCM is supported; other bit depths are left untouched and counted in ampSkipped.
+    byte[] Amplify(byte[] wav, float g)
     {
         if (g <= 1.001f && g >= 0.999f) return wav;
         try
         {
             byte[] o = (byte[])wav.Clone();
             int pos = 12;
+            int bits = 16, fmtTag = 1;
             while (pos + 8 <= o.Length)
             {
                 string id = System.Text.Encoding.ASCII.GetString(o, pos, 4);
                 int size = BitConverter.ToInt32(o, pos + 4);
-                if (id == "data")
+                if (id == "fmt " && pos + 24 <= o.Length)
                 {
+                    fmtTag = BitConverter.ToUInt16(o, pos + 8);
+                    bits = BitConverter.ToUInt16(o, pos + 22);
+                }
+                else if (id == "data")
+                {
+                    if (bits != 16 || (fmtTag != 1 && fmtTag != 0xFFFE)) { ampSkipped++; return wav; }
                     int start = pos + 8;
-                    int end = Math.Min(o.Length, start + size);
+                    int end = (size <= 0 || start + size > o.Length) ? o.Length : start + size;
                     for (int i = start; i + 1 < end; i += 2)
                     {
                         double x = BitConverter.ToInt16(o, i) / 32768.0 * g;
@@ -225,6 +245,7 @@ public class ExhaustPops : Script
                     }
                     break;
                 }
+                if (size < 0) break;
                 pos += 8 + size + (size & 1);
             }
             return o;
@@ -264,6 +285,14 @@ public class ExhaustPops : Script
         Vehicle v = p.CurrentVehicle;
         if (v == null || !v.Exists() || v.Driver != p || !v.IsEngineRunning) return;
 
+        // reset per-vehicle state when switching vehicles (stale gas/gear/rpm made triggers differ between cars)
+        if (v.Handle != lastVehHandle)
+        {
+            lastVehHandle = v.Handle;
+            lastGas = 0f; lastGear = 0; lastRpm = 0f; liftUntil = 0; shiftPopsLeft = 0;
+        }
+        DrawGlow(v);
+
         // 71 = INPUT_VEH_ACCELERATE, 72 = INPUT_VEH_BRAKE
         float gas = Function.Call<float>(Hash.GET_CONTROL_NORMAL, 0, 71);
         float brake = Function.Call<float>(Hash.GET_CONTROL_NORMAL, 0, 72);
@@ -289,10 +318,12 @@ public class ExhaustPops : Script
             strong = true;
         // auto pops: occasional pops whenever you coast off-throttle at speed and high RPM
         bool auto = autoPops && gas < 0.3f && v.Speed >= liftMinSpeed && v.CurrentRPM >= liftMinRpm;
-        if (!strong && !auto) return;
+        // cruise pops: pop continuously while the vehicle is moving (no gas/brake/RPM/gear conditions)
+        bool cruise = cruisePops && v.Speed >= Math.Max(minSpeed, 1f);
+        if (!strong && !auto && !cruise) return;
 
         if (now < nextPopTime) return;
-        nextPopTime = strong ? now + rng.Next(minIntervalMs, maxIntervalMs + 1)
+        nextPopTime = (strong || cruise) ? now + rng.Next(minIntervalMs, maxIntervalMs + 1)
                              : now + rng.Next(minIntervalMs * 3, maxIntervalMs * 5 + 1);
 
         if (shiftPopsLeft > 0) shiftPopsLeft--;
@@ -308,6 +339,7 @@ public class ExhaustPops : Script
             if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core")) return;
             fxLoaded = true;
         }
+        glowOffs.Clear();
         string[] bones = { "exhaust", "exhaust_2", "exhaust_3", "exhaust_4", "exhaust_5", "exhaust_6", "exhaust_7", "exhaust_8" };
         bool any = false;
         foreach (string name in bones)
@@ -349,6 +381,10 @@ public class ExhaustPops : Script
 
     void Burst(Vehicle v, Vector3 off)
     {
+        float sc = bigFlame ? flameScale * 2f : flameScale;
+        glowOffs.Add(off);
+        glowHandle = v.Handle;
+        glowUntil = Game.GameTime + 120;
         for (int i = 0; i < flameBursts; i++)
         {
             Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
@@ -358,10 +394,24 @@ public class ExhaustPops : Script
                 if (colorMode <= 7) { float[] c = Palette[colorMode - 1]; r = c[0]; g = c[1]; b = c[2]; }
                 else if (colorMode == 8) Rainbow(Game.GameTime / 400.0 + i * 0.3, out r, out g, out b);
                 else { float[] c = Palette[rng.Next(Palette.Length)]; r = c[0]; g = c[1]; b = c[2]; }
+                glowR = r; glowG = g; glowB = b;
                 Function.Call(Hash.SET_PARTICLE_FX_NON_LOOPED_COLOUR, r, g, b);
             }
             Function.Call(Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY,
-                "veh_backfire", v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, flameScale, false, false, false);
+                "veh_backfire", v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
+        }
+    }
+
+    // Coloured light at the exhaust for a short time after each pop, so the chosen colour is visible
+    // even if the veh_backfire particle ignores the tint.
+    void DrawGlow(Vehicle v)
+    {
+        if (colorMode <= 0 || Game.GameTime >= glowUntil || glowHandle != v.Handle) return;
+        foreach (Vector3 o in glowOffs)
+        {
+            Vector3 w = v.GetOffsetPosition(o);
+            Function.Call(Hash.DRAW_LIGHT_WITH_RANGE, w.X, w.Y, w.Z,
+                (int)(glowR * 255f), (int)(glowG * 255f), (int)(glowB * 255f), bigFlame ? 6f : 3.5f, 8f);
         }
     }
 
@@ -422,18 +472,22 @@ public class ExhaustPops : Script
                 maxIntervalMs = (int)Clamp(maxIntervalMs + 20 * d, 30, 1500);
                 if (minIntervalMs > maxIntervalMs) minIntervalMs = maxIntervalMs;
                 break;
-            case 8: flameScale = Clamp(flameScale + 0.25f * d, 0.25f, 10f); break;
+            case 8: flameScale = Clamp(flameScale + 0.25f * d, 0.25f, 15f); break;
             case 9: triggerMode = (triggerMode + d + 3) % 3; break;
             case 10: flameBursts = (int)Clamp(flameBursts + d, 1, 10); break;
             case 11:
-                gain = Clamp(gain + 0.25f * d, 0.25f, 6f);
+                gain = Clamp(gain + (gain < 6f ? 0.25f : 1f) * d, 0.25f, 20f);
                 LoadSet();
+                if (ampSkipped > 0) Say(vi ? ampSkipped + " file không phải WAV 16-bit, không tăng được" : ampSkipped + " file not 16-bit WAV, cannot amplify");
+                Pop(); // preview
                 break;
             case 12: shiftPops = !shiftPops; break;
             case 13: colorMode = (colorMode + d + ColorModes) % ColorModes; break;
             case 14: autoPops = !autoPops; break;
             case 15: vi = !vi; break;
-            case 16:
+            case 16: bigFlame = !bigFlame; break;
+            case 17: cruisePops = !cruisePops; break;
+            case 18:
                 SaveConfig();
                 break;
         }
@@ -468,6 +522,8 @@ public class ExhaustPops : Script
                 return (vi ? "Màu lửa: " : "Flame colour: ") + (vi ? cv[colorMode] : ce[colorMode]);
             case 14: return (vi ? "Tự nổ khi đang chạy: " : "Auto pops while driving: ") + (autoPops ? on : off);
             case 15: return (vi ? "Ngôn ngữ: Tiếng Việt" : "Language: English");
+            case 16: return (vi ? "Lửa lớn: " : "Big flame: ") + (bigFlame ? on : off);
+            case 17: return (vi ? "Nổ liên tục khi chạy: " : "Cruise pops (always): ") + (cruisePops ? on : off);
             default: return vi ? "[ Lưu cài đặt ]" : "[ Save to ini ]";
         }
     }
