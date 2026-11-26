@@ -1,4 +1,4 @@
-// ExhaustPops.cs v3 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME
+// ExhaustPops.cs v3 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME / pops yield to SpeedAlert voice
 // Trigger: hold throttle + brake together while driving -> random EX_POP_n.wav (+ EX_POP_SUB.wav) + backfire flames.
 // Sound layout is the same as TurboFix:  scripts\ExhaustPops\Sounds\<SetName>\EX_POP_0.wav ... EX_POP_SUB.wav
 // Menu: open/close with a keyboard key (OpenKey in the .ini, default F7). Arrows + Enter/Back, or D-pad + A/B.
@@ -293,6 +293,7 @@ public class ExhaustPops : Script
     void Pop()
     {
         if (!playSound) return;
+        if (VoiceBusy()) return; // SpeedAlert is speaking: skip the pop sound (flames still show)
         try
         {
             if (pops.Count > 0) pops[(soundIndex >= 0 && soundIndex < pops.Count) ? soundIndex : ((soundIndex == -2 && tripIndex >= 0 && tripIndex < pops.Count) ? tripIndex : rng.Next(pops.Count))].Play();
@@ -309,6 +310,20 @@ public class ExhaustPops : Script
     }
 
     bool audioErrorShown = false;
+
+    // SpeedAlert writes the time (Environment.TickCount) when its voice will end into this file
+    bool VoiceBusy()
+    {
+        try
+        {
+            string f = @"scripts\SpeedAlert\voice_busy.txt";
+            if (!File.Exists(f)) return false;
+            int until;
+            if (!int.TryParse(File.ReadAllText(f).Trim(), out until)) return false;
+            return unchecked(until - Environment.TickCount) > 0;
+        }
+        catch { return false; }
+    }
 
     // ------------------------------------------------------------------ main loop
     void OnTick(object sender, EventArgs e)
