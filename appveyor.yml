@@ -1,0 +1,24 @@
+version: 4.0.{build}
+image: Visual Studio 2022
+configuration: Release
+branches:
+  only:
+    - backfire-v4-lemonui
+build_script:
+  - cmd: dotnet --info
+  - cmd: dotnet restore ExhaustPops.csproj
+  - cmd: dotnet build ExhaustPops.csproj -c Release --no-restore -o out
+after_build:
+  - ps: |
+      $ErrorActionPreference = 'Stop'
+      New-Item -ItemType Directory -Force package/scripts | Out-Null
+      Copy-Item out/ExhaustPops.dll,ExhaustPops.ini package/scripts/
+      if (Test-Path out/LemonUI.SHVDN3.dll) { Copy-Item out/LemonUI.SHVDN3.dll package/scripts/ }
+      Copy-Item README.md package/
+      Compress-Archive -Path package/* -DestinationPath BackfireDyza16-V4.zip -Force
+test: off
+artifacts:
+  - path: BackfireDyza16-V4.zip
+    name: BackfireDyza16-V4
+  - path: out/ExhaustPops.dll
+    name: ExhaustPops-DLL
