@@ -1,17 +1,26 @@
-name: Build ExhaustPops
+name: Build ExhaustPops V4
 on:
   push:
   workflow_dispatch:
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '8.0.x'
       - run: dotnet build ExhaustPops.csproj -c Release -o out
+      - name: Package mod (do not replace game ScriptHook)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force package/scripts | Out-Null
+          Copy-Item out/ExhaustPops.dll,ExhaustPops.ini package/scripts/
+          if (Test-Path out/LemonUI.SHVDN3.dll) { Copy-Item out/LemonUI.SHVDN3.dll package/scripts/ }
+          Copy-Item README.md package/
+          Compress-Archive -Path package/* -DestinationPath BackfireDyza16-V4.zip -Force
       - uses: actions/upload-artifact@v4
         with:
-          name: ExhaustPops
-          path: out/ExhaustPops.dll
+          name: BackfireDyza16-V4
+          path: BackfireDyza16-V4.zip
+          if-no-files-found: error

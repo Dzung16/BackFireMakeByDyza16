@@ -1,4 +1,4 @@
-// ExhaustPops.cs v3 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME / pops yield to SpeedAlert voice
+// ExhaustPops.cs v4 by Dyza16 - GTA V (ScriptHookVDotNet v3) - NOT COMPILED / NOT TESTED IN GAME / pops yield to SpeedAlert voice
 // Trigger: hold throttle + brake together while driving -> random EX_POP_n.wav (+ EX_POP_SUB.wav) + backfire flames.
 // Sound layout is the same as TurboFix:  scripts\ExhaustPops\Sounds\<SetName>\EX_POP_0.wav ... EX_POP_SUB.wav
 // Menu: open/close with a keyboard key (OpenKey in the .ini, default F7). Arrows + Enter/Back, or D-pad + A/B.
@@ -10,6 +10,8 @@ using System.IO;
 using GTA;
 using GTA.Math;
 using GTA.Native;
+using LemonUI;
+using LemonUI.Menus;
 
 public class ExhaustPops : Script
 {
@@ -50,7 +52,21 @@ public class ExhaustPops : Script
     int ampSkipped = 0;
     int flameFx = 0;              // v3: 0 veh_backfire, 1 veh_nitrous, 2 exp_grd_flare (experimental, for colour tint)
     bool glow = false;            // coloured light at exhaust; OFF by default because it made the screen flicker
-    static readonly string[] FxNames = { "veh_backfire", "veh_nitrous", "exp_grd_flare" };
+    // The first three indices remain compatible with v3 INIs.
+    static readonly string[] FxNames = { "veh_backfire", "veh_nitrous", "exp_grd_flare", "ent_sht_flame", "exp_sht_flame", "ent_amb_torch_fire", "proj_flare_trail", "ent_amb_fbi_cinder", "ent_amb_elec_crackle", "ent_amb_exhaust_thin", "veh_exhaust_heli_misfire", "veh_backfire", "veh_backfire", "veh_backfire" };
+    static readonly string[] FxLabels = { "Classic backfire", "Nitrous (test)", "Flare (test)", "Fire jet (test)", "Flame burst (test)", "Torch (test)", "Flare trail (test)", "Embers (test)", "Electric sparks (test)", "Exhaust smoke (test)", "Misfire (test)", "Fire + embers", "Fire + jet", "Fire + smoke" };
+    static readonly string[] ExhaustBones = { "exhaust", "exhaust_2", "exhaust_3", "exhaust_4", "exhaust_5", "exhaust_6", "exhaust_7", "exhaust_8", "exhaust_9", "exhaust_10", "exhaust_11", "exhaust_12", "exhaust_13", "exhaust_14", "exhaust_15", "exhaust_16" };
+    readonly List<Vector3> exhaustOffsets = new List<Vector3>();
+    int cachedExhaustHandle, cachedExhaustAt;
+    int quality = 1, particleBudget, previewUntil, previewHandle, lastPreview;
+    bool varyScale = true, rpmScale = true, fallbackExhaust = true, revLimiter = false;
+    float exhaustX, exhaustY = -0.05f, exhaustZ, rotX, rotY;
+    float glowIntensity = 0.45f;
+    int nextVoiceCheck;
+    bool cachedVoiceBusy;
+    readonly ObjectPool pool = new ObjectPool();
+    readonly NativeMenu root = new NativeMenu("BACKFIRE", "DYZA16 | V4");
+    readonly List<Action> refreshUi = new List<Action>();
     int cruiseStyle = 0;          // v3: rhythm of cruise pops, see CruiseGap
     int cruiseBurst = 0;
     int volleyMode = 0;           // v3: 0 off, 1 every 3-4 s, 2 every 6-7 s, 3 every 3-7 s: a short volley of pops
@@ -68,20 +84,17 @@ public class ExhaustPops : Script
     int nextPopTime = 0;
     int liftUntil = 0;
     float lastGas = 0f;
-    bool fxLoaded = false;
 
     // ---- menu ----
-    bool menuOpen = false;
     int sel = 0;
-    string status = "";
-    int statusUntil = 0;
-    const int ItemCount = 23;
 
     public ExhaustPops()
     {
         LoadConfig();
         ScanSets();
         LoadSet();
+        BuildUI();
+        Aborted += (sender, args) => { pool.HideAll(); DisposeSounds(); };
         Tick += OnTick;
         KeyDown += OnKeyDown;
     }
@@ -90,26 +103,16 @@ public class ExhaustPops : Script
     {
         if (e.KeyCode == openKey)
         {
-            menuOpen = !menuOpen;
-            if (menuOpen) ScanSets();
+            if (pool.AreAnyVisible) pool.HideAll();
+            else { ScanSets(); RefreshUI(); root.Visible = true; }
             return;
         }
         if (e.KeyCode == toggleKey)
         {
             enabled = !enabled;
+            if (!enabled) { liftUntil = 0; shiftPopsLeft = 0; volleyLeft = 0; glowUntil = 0; }
+            RefreshUI();
             GTA.UI.Screen.ShowSubtitle(vi ? (enabled ? "Nổ pô: BẬT" : "Nổ pô: TẮT") : (enabled ? "Exhaust pops: ON" : "Exhaust pops: OFF"), 1500);
-            return;
-        }
-        if (!menuOpen) return;
-        switch (e.KeyCode)
-        {
-            case Keys.Down: sel = (sel + 1) % ItemCount; break;
-            case Keys.Up: sel = (sel + ItemCount - 1) % ItemCount; break;
-            case Keys.Left: Change(-1); break;
-            case Keys.Right:
-            case Keys.Enter: Change(+1); break;
-            case Keys.Back:
-            case Keys.Escape: menuOpen = false; break;
         }
     }
 
@@ -143,12 +146,23 @@ public class ExhaustPops : Script
             bigFlame = s.GetValue("Effect", "BigFlame", false);
             soundIndex = s.GetValue("Sound", "PopIndex", -1);
             cruisePops = s.GetValue("Main", "CruisePops", false);
-            flameFx = (int)Clamp(s.GetValue("Effect", "FlameFx", 0), 0, 2);
+            flameFx = (int)Clamp(s.GetValue("Effect", "FlameFx", 0), 0, FxNames.Length - 1);
             volleyMode = (int)Clamp(s.GetValue("Main", "VolleyMode", 0), 0, 3);
             glow = s.GetValue("Effect", "Glow", false);
             cruiseStyle = (int)Clamp(s.GetValue("Main", "CruiseStyle", 0), 0, 4);
             vi = s.GetValue("Menu", "Language", "vi").ToLowerInvariant() != "en";
-            if (maxIntervalMs < minIntervalMs) maxIntervalMs = minIntervalMs;
+            quality = s.GetValue("Effect", "Quality", 1);
+            varyScale = s.GetValue("Effect", "VaryScale", true);
+            rpmScale = s.GetValue("Effect", "RPMScale", true);
+            fallbackExhaust = s.GetValue("Effect", "FallbackExhaust", true);
+            exhaustX = s.GetValue("Effect", "OffsetX", 0f);
+            exhaustY = s.GetValue("Effect", "OffsetY", -0.05f);
+            exhaustZ = s.GetValue("Effect", "OffsetZ", 0f);
+            rotX = s.GetValue("Effect", "RotX", 0f);
+            rotY = s.GetValue("Effect", "RotY", 0f);
+            glowIntensity = s.GetValue("Effect", "GlowIntensity", 0.45f);
+            revLimiter = s.GetValue("Main", "RevLimiter", false);
+            NormalizeSettings();
         }
         catch { }
     }
@@ -187,6 +201,17 @@ public class ExhaustPops : Script
             s.SetValue("Effect", "Glow", glow);
             s.SetValue("Main", "CruiseStyle", cruiseStyle);
             s.SetValue("Menu", "Language", vi ? "vi" : "en");
+            s.SetValue("Effect", "Quality", quality);
+            s.SetValue("Effect", "VaryScale", varyScale);
+            s.SetValue("Effect", "RPMScale", rpmScale);
+            s.SetValue("Effect", "FallbackExhaust", fallbackExhaust);
+            s.SetValue("Effect", "OffsetX", exhaustX);
+            s.SetValue("Effect", "OffsetY", exhaustY);
+            s.SetValue("Effect", "OffsetZ", exhaustZ);
+            s.SetValue("Effect", "RotX", rotX);
+            s.SetValue("Effect", "RotY", rotY);
+            s.SetValue("Effect", "GlowIntensity", glowIntensity);
+            s.SetValue("Main", "RevLimiter", revLimiter);
             s.Save();
             Say(vi ? "Đã lưu" : "Saved");
         }
@@ -215,9 +240,9 @@ public class ExhaustPops : Script
 
     void LoadSet()
     {
-        pops.Clear();
+        DisposeSounds();
         popNames.Clear();
-        sub = null;
+        tripIndex = -1;
         ampSkipped = 0;
         try
         {
@@ -246,6 +271,14 @@ public class ExhaustPops : Script
         }
         catch { }
         if (soundIndex >= pops.Count) soundIndex = -1;
+        tripIndex = pops.Count > 0 ? rng.Next(pops.Count) : -1;
+    }
+
+    void DisposeSounds()
+    {
+        foreach (var player in pops) { try { player.Dispose(); } catch { } }
+        pops.Clear();
+        if (sub != null) { try { sub.Dispose(); } catch { } sub = null; }
     }
 
     // Scales 16-bit PCM samples by g with tanh saturation (drive). Higher g = louder/harder-clipped, up to full scale.
@@ -293,7 +326,8 @@ public class ExhaustPops : Script
     void Pop()
     {
         if (!playSound) return;
-        if (VoiceBusy()) return; // SpeedAlert is speaking: skip the pop sound (flames still show)
+        if (unchecked(Game.GameTime - nextVoiceCheck) >= 0) { cachedVoiceBusy = VoiceBusy(); nextVoiceCheck = Game.GameTime + 100; }
+        if (cachedVoiceBusy || (previewUntil != 0 && VoiceBusy())) return; // SpeedAlert is speaking: skip the pop sound (flames still show)
         try
         {
             if (pops.Count > 0) pops[(soundIndex >= 0 && soundIndex < pops.Count) ? soundIndex : ((soundIndex == -2 && tripIndex >= 0 && tripIndex < pops.Count) ? tripIndex : rng.Next(pops.Count))].Play();
@@ -328,12 +362,12 @@ public class ExhaustPops : Script
     // ------------------------------------------------------------------ main loop
     void OnTick(object sender, EventArgs e)
     {
-        HandleMenu();
-        if (menuOpen) DrawMenu();
-
+        pool.Process();
+        ServicePreview();
+        if (pool.AreAnyVisible) { Vehicle pv = PreviewVehicle(); if (pv != null) DrawGlow(pv); return; }
         if (!enabled) return;
         Ped p = Game.Player.Character;
-        if (p == null || !p.Exists() || !p.IsInVehicle()) { lastVehHandle = 0; return; }
+        if (p == null || !p.Exists() || !p.IsInVehicle()) { lastVehHandle = 0; glowUntil = 0; return; }
         Vehicle v = p.CurrentVehicle;
         if (v == null || !v.Exists() || v.Driver != p || !v.IsEngineRunning) return;
 
@@ -341,7 +375,7 @@ public class ExhaustPops : Script
         if (v.Handle != lastVehHandle)
         {
             lastVehHandle = v.Handle;
-            lastGas = 0f; lastGear = 0; lastRpm = 0f; liftUntil = 0; shiftPopsLeft = 0;
+            lastGas = 0f; lastGear = 0; lastRpm = 0f; liftUntil = 0; shiftPopsLeft = 0; nextPopTime = 0; cruiseBurst = 0; glowUntil = 0;
             volleyLeft = 0; nextVolleyTime = Game.GameTime + NextVolleyDelay();
             tripIndex = pops.Count > 0 ? rng.Next(pops.Count) : -1; // new random pop sound each time you get in a vehicle
         }
@@ -353,7 +387,7 @@ public class ExhaustPops : Script
         int now = Game.GameTime;
 
         // lift-off detection (anti-lag style): throttle was down, now released, at speed and high RPM
-        if (lastGas >= 0.6f && gas < 0.3f && v.Speed >= liftMinSpeed && v.CurrentRPM >= liftMinRpm)
+        if (lastGas >= 0.6f && gas < 0.3f && v.Speed >= liftMinSpeed && Math.Max(lastRpm, v.CurrentRPM) >= liftMinRpm)
             liftUntil = now + liftDurationMs;
         lastGas = gas;
 
@@ -364,7 +398,7 @@ public class ExhaustPops : Script
         lastGear = gear;
         lastRpm = v.CurrentRPM;
 
-        bool strong = false;
+        bool strong = revLimiter && gas >= 0.75f && v.CurrentRPM >= 0.93f;
         if (shiftPopsLeft > 0) strong = true;
         if ((triggerMode == 0 || triggerMode == 2) && gas >= inputThreshold && brake >= inputThreshold && v.Speed >= minSpeed)
             strong = true;
@@ -432,39 +466,63 @@ public class ExhaustPops : Script
         }
     }
 
-    void Flames(Vehicle v)
+    bool LoadCore()
     {
-        if (!fxLoaded)
-        {
-            Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
-            if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core")) return;
-            fxLoaded = true;
-        }
-        glowOffs.Clear();
-        string[] bones = { "exhaust", "exhaust_2", "exhaust_3", "exhaust_4", "exhaust_5", "exhaust_6", "exhaust_7", "exhaust_8" };
-        bool any = false;
-        foreach (string name in bones)
+        if (Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core")) return true;
+        Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
+        return false;
+    }
+
+    void CacheExhaust(Vehicle v)
+    {
+        if (cachedExhaustHandle == v.Handle && unchecked(Game.GameTime - cachedExhaustAt) < 2000) return;
+        cachedExhaustHandle = v.Handle;
+        cachedExhaustAt = Game.GameTime;
+        exhaustOffsets.Clear();
+        foreach (string name in ExhaustBones)
         {
             int idx = Function.Call<int>(Hash.GET_ENTITY_BONE_INDEX_BY_NAME, v.Handle, name);
-            if (idx == -1) continue;
-            any = true;
-            Vector3 world = Function.Call<Vector3>(Hash.GET_WORLD_POSITION_OF_ENTITY_BONE, v.Handle, idx);
-            Vector3 off = v.GetPositionOffset(world);
-            Burst(v, off);
+            if (idx < 0) continue;
+            Vector3 off = v.GetPositionOffset(Function.Call<Vector3>(Hash.GET_WORLD_POSITION_OF_ENTITY_BONE, v.Handle, idx));
+            bool duplicate = false;
+            foreach (Vector3 old in exhaustOffsets)
+                if ((off.X-old.X)*(off.X-old.X) + (off.Y-old.Y)*(off.Y-old.Y) + (off.Z-old.Z)*(off.Z-old.Z) < 0.001225f) { duplicate = true; break; }
+            if (!duplicate) exhaustOffsets.Add(off);
         }
-        if (!any)
+        if (exhaustOffsets.Count == 0 && fallbackExhaust)
         {
-            // no exhaust bone (some bikes / add-on models): fire from the rear-bottom centre of the model
             try
             {
-                OutputArgument mn = new OutputArgument();
-                OutputArgument mx = new OutputArgument();
-                Function.Call(Hash.GET_MODEL_DIMENSIONS, (int)v.Model.Hash, mn, mx);
-                Vector3 min = mn.GetResult<Vector3>();
-                Burst(v, new Vector3(0f, min.Y, min.Z + 0.35f));
+                using (var mn = new OutputArgument())
+                using (var mx = new OutputArgument())
+                {
+                    Function.Call(Hash.GET_MODEL_DIMENSIONS, (int)v.Model.Hash, mn, mx);
+                    Vector3 min = mn.GetResult<Vector3>();
+                    exhaustOffsets.Add(new Vector3(0f, min.Y, min.Z + 0.35f));
+                }
             }
             catch { }
         }
+    }
+
+    void Flames(Vehicle v)
+    {
+        if (!LoadCore()) return;
+        CacheExhaust(v);
+        glowOffs.Clear();
+        particleBudget = quality == 0 ? 8 : quality == 1 ? 16 : 32;
+        int count = exhaustOffsets.Count;
+        if (count == 0) return;
+        int layers = flameFx >= 11 ? 2 : 1;
+        int perOutlet = Math.Max(1, Math.Min(flameBursts, particleBudget / Math.Max(1, count * layers)));
+        // Round-robin: all outlets receive one particle before any extra layers.
+        for (int round = 0; round < perOutlet && particleBudget > 0; round++)
+            foreach (Vector3 o in exhaustOffsets)
+            {
+                if (particleBudget <= 0) break;
+                Vector3 off = o + new Vector3(exhaustX, exhaustY, exhaustZ);
+                Burst(v, off, round, perOutlet);
+            }
     }
 
     static readonly float[][] Palette =
@@ -480,26 +538,43 @@ public class ExhaustPops : Script
     // 0 default, 1-7 fixed colours, 8 rainbow, 9 random each pop
     const int ColorModes = 10;
 
-    void Burst(Vehicle v, Vector3 off)
+    bool Emit(Vehicle v, Vector3 off, string fx, float sc, float r, float g, float b, bool tint)
     {
-        float sc = bigFlame ? flameScale * 1.5f : flameScale;
-        glowOffs.Add(off);
-        glowHandle = v.Handle;
-        glowUntil = Game.GameTime + 100;
-        for (int i = 0; i < flameBursts; i++)
+        if (particleBudget <= 0) return false;
+        particleBudget--;
+        Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
+        // Always reset non-looped tint to avoid carrying a previous setting.
+        Function.Call(Hash.SET_PARTICLE_FX_NON_LOOPED_COLOUR, tint ? r : 1f, tint ? g : 1f, tint ? b : 1f);
+        return Function.Call<bool>(Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY,
+            fx, v.Handle, off.X, off.Y, off.Z, rotX, rotY, rotZ, sc, false, false, false);
+    }
+
+    void Burst(Vehicle v, Vector3 off, int round, int rounds)
+    {
+        float sc = flameScale * (bigFlame ? 1.5f : 1f);
+        if (rpmScale) sc *= 0.65f + 0.65f * Clamp(v.CurrentRPM, 0f, 1f);
+        if (varyScale) sc *= 0.8f + (float)rng.NextDouble() * 0.4f;
+        sc = Clamp(sc, 0.1f, quality == 0 ? 3f : quality == 1 ? 6f : 15f);
+        float r = 1f, g = 0.5f, b = 0.1f;
+        if (colorMode > 0)
         {
-            Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
-            if (colorMode > 0)
-            {
-                float r, g, b;
-                if (colorMode <= 7) { float[] c = Palette[colorMode - 1]; r = c[0]; g = c[1]; b = c[2]; }
-                else if (colorMode == 8) Rainbow(Game.GameTime / 400.0 + i * 0.3, out r, out g, out b);
-                else { float[] c = Palette[rng.Next(Palette.Length)]; r = c[0]; g = c[1]; b = c[2]; }
-                glowR = r; glowG = g; glowB = b;
-                Function.Call(Hash.SET_PARTICLE_FX_NON_LOOPED_COLOUR, r, g, b);
-            }
-            Function.Call(Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY,
-                FxNames[flameFx], v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
+            if (colorMode <= 7) { var c = Palette[colorMode - 1]; r = c[0]; g = c[1]; b = c[2]; }
+            else if (colorMode == 8) Rainbow(Game.GameTime / 400.0, out r, out g, out b);
+            else { var c = Palette[rng.Next(Palette.Length)]; r = c[0]; g = c[1]; b = c[2]; }
+        }
+        if (round == 0)
+        {
+            glowOffs.Add(off); glowHandle = v.Handle; glowUntil = Game.GameTime + 140;
+            glowR = r; glowG = g; glowB = b;
+        }
+        string primary = FxNames[flameFx];
+        if (!Emit(v, off, primary, sc, r, g, b, colorMode > 0) && primary != "veh_backfire")
+            Emit(v, off, "veh_backfire", sc, r, g, b, false);
+        // Extra layer only after the first pass, or when there is room for every outlet.
+        if (flameFx >= 11 && particleBudget >= Math.Max(1, exhaustOffsets.Count) && (round > 0 || rounds == 1))
+        {
+            string secondary = flameFx == 11 ? "ent_amb_fbi_cinder" : flameFx == 12 ? "ent_sht_flame" : "ent_amb_exhaust_thin";
+            Emit(v, off, secondary, sc * 0.65f, r, g, b, colorMode > 0);
         }
     }
 
@@ -507,12 +582,12 @@ public class ExhaustPops : Script
     // even if the veh_backfire particle ignores the tint.
     void DrawGlow(Vehicle v)
     {
-        if (!glow || colorMode <= 0 || Game.GameTime >= glowUntil || glowHandle != v.Handle) return;
+        if (!glow || Game.GameTime >= glowUntil || glowHandle != v.Handle) return;
         foreach (Vector3 o in glowOffs)
         {
             Vector3 w = v.GetOffsetPosition(o);
             Function.Call(Hash.DRAW_LIGHT_WITH_RANGE, w.X, w.Y, w.Z,
-                (int)(glowR * 255f), (int)(glowG * 255f), (int)(glowB * 255f), 1.6f, 0.9f * Math.Max(0f, (glowUntil - Game.GameTime) / 100f));
+                (int)(glowR * 255f), (int)(glowG * 255f), (int)(glowB * 255f), 1.6f, glowIntensity * Math.Max(0f, (glowUntil - Game.GameTime) / 140f));
         }
     }
 
@@ -524,29 +599,7 @@ public class ExhaustPops : Script
     }
 
     // ------------------------------------------------------------------ menu
-    bool JustPressed(int control)
-    {
-        return Function.Call<bool>(Hash.IS_DISABLED_CONTROL_JUST_PRESSED, 0, control);
-    }
-
-    void Say(string s) { status = s; statusUntil = Game.GameTime + 2000; }
-
-    void HandleMenu()
-    {
-        if (!menuOpen) return;
-
-        // block game actions that share the D-pad / face buttons while the menu is open
-        int[] block = { 172, 173, 174, 175, 176, 177, 24, 25, 22, 23, 51, 52, 85, 99, 100 };
-        foreach (int c in block)
-            Function.Call(Hash.DISABLE_CONTROL_ACTION, 0, c, true);
-
-        if (JustPressed(173)) sel = (sel + 1) % ItemCount;          // D-pad down
-        else if (JustPressed(172)) sel = (sel + ItemCount - 1) % ItemCount; // D-pad up
-        else if (JustPressed(174)) Change(-1);                      // D-pad left
-        else if (JustPressed(175) || JustPressed(176)) Change(+1);  // D-pad right / A
-        else if (JustPressed(177)) menuOpen = false;                // B
-    }
-
+    void Say(string message) { GTA.UI.Screen.ShowSubtitle(message, 2000); }
     void Change(int d)
     {
         switch (sel)
@@ -598,7 +651,7 @@ public class ExhaustPops : Script
                 }
                 break;
             case 19: cruiseStyle = (cruiseStyle + d + 5) % 5; break;
-            case 20: flameFx = (flameFx + d + 3) % 3; break;
+            case 20: flameFx = (flameFx + d + FxNames.Length) % FxNames.Length; break;
             case 21: volleyMode = (volleyMode + d + 4) % 4; break;
             case 22:
                 SaveConfig();
@@ -606,7 +659,7 @@ public class ExhaustPops : Script
         }
     }
 
-    static float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
+    static float Clamp(float v, float lo, float hi) { return float.IsNaN(v) ? lo : (v < lo ? lo : (v > hi ? hi : v)); }
 
     string Label(int i)
     {
@@ -641,10 +694,7 @@ public class ExhaustPops : Script
                 string[] vv = { "TẮT", "3-4 giây/đợt", "6-7 giây/đợt", "3-7 giây/đợt" };
                 string[] ve = { "OFF", "every 3-4 s", "every 6-7 s", "every 3-7 s" };
                 return (vi ? "Nổ từng đợt: " : "Volley pops: ") + (vi ? vv[volleyMode] : ve[volleyMode]);
-            case 20:
-                string[] fv = { "Mặc định (veh_backfire)", "Thử: veh_nitrous", "Thử: exp_grd_flare" };
-                string[] fe = { "Default (veh_backfire)", "Test: veh_nitrous", "Test: exp_grd_flare" };
-                return (vi ? "Hiệu ứng lửa: " : "Flame effect: ") + (vi ? fv[flameFx] : fe[flameFx]);
+            case 20: return (vi ? "Hiệu ứng: " : "Effect: ") + FxLabels[flameFx];
             case 19:
                 string[] sv = { "Liên tục", "Nhịp đều", "Chùm 3 tiếng rồi nghỉ", "Lách tách (ngẫu nhiên)", "Theo ga" };
                 string[] se = { "Continuous", "Steady beat", "Bursts of 3", "Crackle (random)", "Follow throttle" };
@@ -654,34 +704,176 @@ public class ExhaustPops : Script
         }
     }
 
-    void DrawMenu()
+    void NormalizeSettings()
     {
-        float x = 0.22f, w = 0.36f, y0 = 0.06f, rowH = 0.036f;
-        Rect(x, y0 + (ItemCount + 1) * rowH / 2f - rowH / 2f, w, (ItemCount + 2) * rowH, 0, 0, 0, 170);
-        Text((vi ? "NỔ PÔ" : "EXHAUST POPS") + "  -  Dyza16", x - w / 2f + 0.01f, y0 - 0.012f, 0.5f, 255, 255, 255);
-        for (int i = 0; i < ItemCount; i++)
+        minIntervalMs = (int)Clamp(minIntervalMs, 30, 1000);
+        maxIntervalMs = (int)Clamp(maxIntervalMs, minIntervalMs, 1500);
+        inputThreshold = Clamp(inputThreshold, 0.1f, 1f);
+        minSpeed = Clamp(minSpeed, 0f, 60f);
+        liftMinSpeed = Clamp(liftMinSpeed, 0f, 60f);
+        liftMinRpm = Clamp(liftMinRpm, 0.1f, 1f);
+        liftDurationMs = (int)Clamp(liftDurationMs, 100, 5000);
+        flameScale = Clamp(flameScale, 0.25f, 15f);
+        flameBursts = (int)Clamp(flameBursts, 1, 10);
+        gain = Clamp(gain, 0.25f, 20f);
+        triggerMode = (int)Clamp(triggerMode, 0, 2);
+        colorMode = (int)Clamp(colorMode, 0, ColorModes - 1);
+        quality = (int)Clamp(quality, 0, 2);
+        soundIndex = Math.Max(-2, soundIndex);
+        exhaustX = Clamp(exhaustX, -2f, 2f);
+        exhaustY = Clamp(exhaustY, -2f, 2f);
+        exhaustZ = Clamp(exhaustZ, -2f, 2f);
+        rotX = Clamp(rotX, -180f, 180f);
+        rotY = Clamp(rotY, -180f, 180f);
+        rotZ = Clamp(rotZ, -180f, 180f);
+        glowIntensity = Clamp(glowIntensity, 0f, 1.5f);
+    }
+
+    NativeMenu Sub(NativeMenu parent, string title)
+    {
+        var m = new NativeMenu(title, "DYZA16 | BACKFIRE V4");
+        parent.Add(m);
+        pool.Add(m);
+        return m;
+    }
+
+    void ActionItem(NativeMenu m, string name, Action action)
+    {
+        var item = new NativeItem(name);
+        item.Activated += (sender, args) => { action(); RefreshUI(); };
+        m.Add(item);
+    }
+
+    void ToggleItem(NativeMenu m, Func<string> label, Action action)
+    {
+        var item = new NativeItem(label());
+        item.Activated += (sender, args) => { action(); RefreshUI(); };
+        m.Add(item);
+        refreshUi.Add(() => item.Title = label());
+    }
+
+    void Adjust(NativeMenu parent, string name, Func<string> value, Action<int> change)
+    {
+        var m = Sub(parent, name);
+        var current = new NativeItem(value());
+        m.Add(current);
+        refreshUi.Add(() => current.Title = value());
+        ActionItem(m, vi ? "Tăng / Tiếp theo" : "Increase / Next", () => change(1));
+        ActionItem(m, vi ? "Giảm / Trước" : "Decrease / Previous", () => change(-1));
+        ActionItem(m, vi ? "Thử lửa" : "Preview", QueuePreview);
+    }
+
+    void OldToggle(NativeMenu m, int id)
+    {
+        ToggleItem(m, () => Label(id), () => { sel = id; Change(1); });
+    }
+    void OldAdjust(NativeMenu m, string name, int id)
+    {
+        Adjust(m, name, () => Label(id), d => { sel = id; Change(d); });
+    }
+
+    void RefreshUI() { foreach (Action a in refreshUi) a(); }
+    string B(string label, bool val) { return label + ": " + (val ? "ON" : "OFF"); }
+
+    void BuildUI()
+    {
+        pool.Add(root);
+        OldToggle(root, 0);
+        var presets = Sub(root, "Preset");
+        ActionItem(presets, "OEM / Daily", () => Preset(0));
+        ActionItem(presets, "Sport / Crackle", () => Preset(1));
+        ActionItem(presets, "Race / Anti-lag", () => Preset(2));
+        ActionItem(presets, "Flame Show", () => Preset(3));
+        ActionItem(presets, "Rainbow Show", () => Preset(4));
+        var effects = Sub(root, "Hiệu ứng / Effects");
+        var library = Sub(effects, "Thư viện PTFX");
+        for (int i = 0; i < FxNames.Length; i++)
         {
-            float cy = y0 + (i + 1) * rowH;
-            if (i == sel) Rect(x, cy + 0.015f, w - 0.01f, rowH - 0.004f, 255, 160, 0, 200);
-            Text(Label(i), x - w / 2f + 0.012f, cy, 0.38f, 255, 255, 255);
+            int id = i;
+            ToggleItem(library, () => (flameFx == id ? "[X] " : "[ ] ") + FxLabels[id], () => { flameFx = id; QueuePreview(); });
         }
-        string hint = Game.GameTime < statusUntil ? status : (vi ? "Mũi tên/D-pad: chọn, đổi   Enter/A: đổi   Back/B: đóng" : "Arrows/D-pad: move, change   Enter/A: change   Back/B: close");
-        Text(hint, x - w / 2f + 0.012f, y0 + (ItemCount + 1) * rowH, 0.32f, 200, 200, 200);
+        OldAdjust(effects, "Màu lửa / Color", 13);
+        OldAdjust(effects, "Kích thước / Scale", 8);
+        OldAdjust(effects, "Số tia / Bursts", 10);
+        OldToggle(effects, 16);
+        ToggleItem(effects, () => B("Dynamic scale", varyScale), () => varyScale = !varyScale);
+        ToggleItem(effects, () => B("RPM scale", rpmScale), () => rpmScale = !rpmScale);
+        ToggleItem(effects, () => B("Glow", glow), () => glow = !glow);
+        Adjust(effects, "Glow intensity", () => glowIntensity.ToString("0.00"), d => glowIntensity = Clamp(glowIntensity + d * 0.05f, 0f, 1.5f));
+        var trigger = Sub(root, "Kiểu nổ / Triggers");
+        OldAdjust(trigger, "Trigger mode", 9);
+        OldToggle(trigger, 12); OldToggle(trigger, 14); OldToggle(trigger, 17);
+        ToggleItem(trigger, () => B("Rev limiter", revLimiter), () => revLimiter = !revLimiter);
+        OldAdjust(trigger, "Cruise rhythm", 19); OldAdjust(trigger, "Volley", 21);
+        OldAdjust(trigger, "Throttle threshold", 4); OldAdjust(trigger, "Min speed", 5);
+        OldAdjust(trigger, "Min interval", 6); OldAdjust(trigger, "Max interval", 7);
+        Adjust(trigger, "Lift RPM", () => liftMinRpm.ToString("0.00"), d => liftMinRpm = Clamp(liftMinRpm + d * 0.05f, 0.1f, 1f));
+        Adjust(trigger, "Lift duration (ms)", () => liftDurationMs.ToString(), d => liftDurationMs = (int)Clamp(liftDurationMs + d * 100, 100, 5000));
+        Adjust(trigger, "Lift speed (m/s)", () => liftMinSpeed.ToString("0"), d => liftMinSpeed = Clamp(liftMinSpeed + d, 0f, 60f));
+        var audio = Sub(root, "Âm thanh / Audio");
+        OldToggle(audio, 1); OldToggle(audio, 2);
+        OldAdjust(audio, "Sound set", 3); OldAdjust(audio, "Pop sample", 18); OldAdjust(audio, "Volume", 11);
+        ActionItem(audio, "Reload sound sets", () => { ScanSets(); LoadSet(); });
+        var tuning = Sub(root, "Căn chỉnh pô / Exhaust");
+        ToggleItem(tuning, () => B("Fallback exhaust", fallbackExhaust), () => { fallbackExhaust = !fallbackExhaust; cachedExhaustHandle = 0; });
+        Adjust(tuning, "Offset X", () => exhaustX.ToString("0.00"), d => exhaustX = Clamp(exhaustX + d * 0.05f, -2f, 2f));
+        Adjust(tuning, "Offset Y", () => exhaustY.ToString("0.00"), d => exhaustY = Clamp(exhaustY + d * 0.05f, -2f, 2f));
+        Adjust(tuning, "Offset Z", () => exhaustZ.ToString("0.00"), d => exhaustZ = Clamp(exhaustZ + d * 0.05f, -2f, 2f));
+        Adjust(tuning, "Rotation X", () => rotX.ToString("0"), d => rotX = Clamp(rotX + d * 5, -180f, 180f));
+        Adjust(tuning, "Rotation Y", () => rotY.ToString("0"), d => rotY = Clamp(rotY + d * 5, -180f, 180f));
+        Adjust(tuning, "Rotation Z", () => rotZ.ToString("0"), d => rotZ = Clamp(rotZ + d * 5, -180f, 180f));
+        ActionItem(tuning, "Reset alignment", () => { exhaustX = exhaustZ = rotX = rotY = rotZ = 0f; exhaustY = -0.05f; cachedExhaustHandle = 0; });
+        var perf = Sub(root, "Hiệu năng / Performance");
+        ToggleItem(perf, () => "Quality: " + new[] { "Low (8)", "Balanced (16)", "Ultra (32)" }[quality], () => quality = (quality + 1) % 3);
+        OldToggle(perf, 15);
+        ActionItem(root, "Thử lửa / Preview", QueuePreview);
+        ActionItem(root, "Lưu / Save INI", SaveConfig);
+        ActionItem(root, "Reload INI", () => { LoadConfig(); NormalizeSettings(); ScanSets(); LoadSet(); cachedExhaustHandle = 0; });
+        RefreshUI();
     }
 
-    void Rect(float cx, float cy, float w, float h, int r, int g, int b, int a)
+    void Preset(int p)
     {
-        Function.Call(Hash.DRAW_RECT, cx, cy, w, h, r, g, b, a);
+        flameFx = p == 3 ? 12 : p == 4 ? 2 : 0;
+        flameScale = new[] { 0.75f, 1.5f, 2.5f, 4f, 3f }[p];
+        flameBursts = new[] { 1, 2, 3, 4, 3 }[p];
+        minIntervalMs = new[] { 240, 140, 90, 90, 120 }[p];
+        maxIntervalMs = new[] { 450, 300, 180, 180, 220 }[p];
+        colorMode = p == 4 ? 8 : 0;
+        triggerMode = 2; autoPops = p >= 1; shiftPops = true;
+        revLimiter = p >= 2; bigFlame = p == 3;
+        cruisePops = p >= 3; cruiseStyle = p == 3 ? 2 : 3;
+        glow = false; volleyMode = 0; enabled = true;
+        QueuePreview();
     }
 
-    void Text(string s, float x, float y, float scale, int r, int g, int b)
+    Vehicle PreviewVehicle()
     {
-        Function.Call(Hash.SET_TEXT_FONT, 4);
-        Function.Call(Hash.SET_TEXT_SCALE, scale, scale);
-        Function.Call(Hash.SET_TEXT_COLOUR, r, g, b, 255);
-        Function.Call(Hash.SET_TEXT_OUTLINE);
-        Function.Call(Hash.BEGIN_TEXT_COMMAND_DISPLAY_TEXT, "STRING");
-        Function.Call(Hash.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME, s);
-        Function.Call(Hash.END_TEXT_COMMAND_DISPLAY_TEXT, x, y, 0);
+        Ped p = Game.Player.Character;
+        if (p == null || !p.Exists() || !p.IsInVehicle()) return null;
+        Vehicle v = p.CurrentVehicle;
+        return v != null && v.Exists() && v.Driver == p && v.IsEngineRunning ? v : null;
+    }
+
+    void QueuePreview()
+    {
+        Vehicle v = PreviewVehicle();
+        if (v == null) { Say("Sit in driver seat with engine on."); return; }
+        if (unchecked(Game.GameTime - lastPreview) < 250 && lastPreview != 0) return;
+        lastPreview = Game.GameTime;
+        previewHandle = v.Handle;
+        previewUntil = Game.GameTime + 1500;
+        LoadCore();
+    }
+
+    void ServicePreview()
+    {
+        if (previewUntil == 0) return;
+        Vehicle v = PreviewVehicle();
+        if (v == null || v.Handle != previewHandle || Game.GameTime >= previewUntil) { previewUntil = 0; return; }
+        DrawGlow(v);
+        if (!LoadCore()) return;
+        previewUntil = 0;
+        Flames(v); Pop();
     }
 }

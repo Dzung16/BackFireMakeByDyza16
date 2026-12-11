@@ -1,1 +1,9 @@
-# BackFireMakeByDyza16
+# Backfire Dyza16 V4 — experimental SHVDN3 build
+
+F7 opens LemonUI, F8 toggles pops. Keep the original scripts/ExhaustPops/Sounds/<Set>/EX_POP_*.wav and optional EX_POP_SUB.wav. Existing INI settings remain readable. Back up the existing INI before replacing it. Install only one ExhaustPops.dll. LemonUI.SHVDN3 1.10.0 is the compile dependency; requires SHVDN3 3.5.1 API compatibility. If iOS already has LemonUI, do not overwrite it without checking its assembly/API version. The included DLL is optional for installs already providing a compatible LemonUI. No game DLL should be replaced. 
+
+Features: 11 selectable particle candidates plus three layered variants, 10 color modes (particle tint support varies), five presets, RPM scaling, throttle/brake/lift/shift/cruise/volley/rev triggers, 16 exhaust bone names, configurable offset/rotation, 8/16/32 particle call budgets per pop, live preview, WAV set selection and SpeedAlert voice priority. Preview works with the driver in a running vehicle. Experimental particle effects may be missing or invisible in the iOS build; rejected native calls fall back to veh_backfire. A true return value does not guarantee visible effects or tint. Glow defaults off to avoid flashing. This script creates visual effects only; no fire damage or explosions. Not a multiplayer synchronization implementation.
+
+Particle name references: https://wiki.rage.mp/wiki/Particles_Effects and https://github.com/nitanmarcel/GTA-V-Particle-Effects. Existing veh_nitrous candidate retained but unverified in core. LemonUI: https://github.com/LemonUIbyLemon/LemonUI (MIT). Compile workflow produces the installation ZIP; runtime test on iOS required.
+
+Test matrix: F7 D-pad/A/B, F8, save/reload, stationary preview, single/dual exhaust, bike fallback, shift/lift, sound sets, SpeedAlert, all effect candidates, Low/Balanced/Ultra at sustained RPM, switching vehicle and engine shutdown. 
