@@ -3,11 +3,13 @@
     <TargetFramework>net48</TargetFramework>
     <OutputType>Library</OutputType>
     <AssemblyName>ExhaustPops</AssemblyName>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
     <LangVersion>latest</LangVersion>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="System.Windows.Forms" />
     <Reference Include="System.Drawing" />
+    <PackageReference Include="LemonUI.SHVDN3" Version="2.2.0" />
   </ItemGroup>
   <ItemGroup Condition="Exists('lib\ScriptHookVDotNet3.dll')">
     <Reference Include="ScriptHookVDotNet3">
@@ -16,6 +18,7 @@
     </Reference>
   </ItemGroup>
   <ItemGroup Condition="!Exists('lib\ScriptHookVDotNet3.dll')">
-    <PackageReference Include="ScriptHookVDotNet3" Version="3.0.4" ExcludeAssets="runtime" />
+    <PackageReference Include="ScriptHookVDotNet3" Version="3.6.0" ExcludeAssets="runtime" />
   </ItemGroup>
 </Project>
+

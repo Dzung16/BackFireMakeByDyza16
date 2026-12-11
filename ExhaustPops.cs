@@ -4,11 +4,12 @@
 // Menu: open/close with a keyboard key (OpenKey in the .ini, default F7). Arrows + Enter/Back, or D-pad + A/B.
 using System;
 using System.Collections.Generic;
-using System.Drawing;
+using LemonUI;
+using LemonUI.Menus;
 using System.Windows.Forms;
 using System.IO;
 using GTA;
-using GTA.Math;
+using Vector3 = GTA.Math.Vector3;
 using GTA.Native;
 
 public class ExhaustPops : Script
@@ -50,7 +51,27 @@ public class ExhaustPops : Script
     int ampSkipped = 0;
     int flameFx = 0;              // v3: 0 veh_backfire, 1 veh_nitrous, 2 exp_grd_flare (experimental, for colour tint)
     bool glow = false;            // coloured light at exhaust; OFF by default because it made the screen flicker
-    static readonly string[] FxNames = { "veh_backfire", "veh_nitrous", "exp_grd_flare" };
+    sealed class ExhaustEffect
+    {
+        public readonly string Asset, Name;
+        public readonly int Duration;
+        public ExhaustEffect(string asset, string name, int duration = 0)
+        {
+            Asset = asset; Name = name; Duration = duration;
+        }
+    }
+    static readonly ExhaustEffect[] Effects = {
+        new ExhaustEffect("core", "veh_backfire"),
+        new ExhaustEffect("veh_xs_vehicle_mods", "veh_nitrous", 150),
+        new ExhaustEffect("core", "exp_grd_flare"),
+        new ExhaustEffect("core", "veh_backfire_narrow"),
+        new ExhaustEffect("core", "veh_sm_car_small_backfire"),
+        new ExhaustEffect("veh_sanctus", "veh_sanctus_backfire"),
+        new ExhaustEffect("core", "veh_exhaust_afterburner", 190),
+        new ExhaustEffect("veh_sm_pyro", "veh_exhaust_afterburner_pyro", 180),
+        new ExhaustEffect("veh_sm_pyro", "veh_exhaust_afterburner_molotok", 180),
+        new ExhaustEffect("veh_ih_alk", "veh_ih_exhaust_afterburner_alk", 180)
+    };
     int cruiseStyle = 0;          // v3: rhythm of cruise pops, see CruiseGap
     int cruiseBurst = 0;
     int volleyMode = 0;           // v3: 0 off, 1 every 3-4 s, 2 every 6-7 s, 3 every 3-7 s: a short volley of pops
@@ -68,13 +89,21 @@ public class ExhaustPops : Script
     int nextPopTime = 0;
     int liftUntil = 0;
     float lastGas = 0f;
-    bool fxLoaded = false;
+    readonly List<int> jetHandles = new List<int>();
+    int jetsUntil;
+    int jetVehicle;
 
     // ---- menu ----
-    bool menuOpen = false;
-    int sel = 0;
-    string status = "";
-    int statusUntil = 0;
+    readonly ObjectPool pool = new ObjectPool();
+    readonly NativeMenu menu = new NativeMenu("Dyza16", "BackFire");
+    readonly List<NativeItem> rows = new List<NativeItem>();
+    sealed class SettingItem : NativeSlidableItem
+    {
+        readonly Action<int> adjust;
+        public SettingItem(string title, Action<int> adjust) : base(title, "") { this.adjust = adjust; }
+        public override void GoLeft() { adjust(-1); }
+        public override void GoRight() { adjust(1); }
+    }
     const int ItemCount = 23;
 
     public ExhaustPops()
@@ -82,6 +111,17 @@ public class ExhaustPops : Script
         LoadConfig();
         ScanSets();
         LoadSet();
+        pool.Add(menu);
+        for (int i = 0; i < ItemCount; i++)
+        {
+            int index = i;
+            NativeItem item = i == ItemCount - 1 ? new NativeItem(Label(i)) :
+                new SettingItem(Label(i), step => Change(index, step));
+            item.Activated += (sender, args) => Change(index, 1);
+            rows.Add(item);
+            menu.Add(item);
+        }
+        Aborted += (sender, args) => StopJets();
         Tick += OnTick;
         KeyDown += OnKeyDown;
     }
@@ -90,8 +130,8 @@ public class ExhaustPops : Script
     {
         if (e.KeyCode == openKey)
         {
-            menuOpen = !menuOpen;
-            if (menuOpen) ScanSets();
+            menu.Visible = !menu.Visible;
+            if (menu.Visible) { ScanSets(); RefreshMenu(); }
             return;
         }
         if (e.KeyCode == toggleKey)
@@ -99,17 +139,6 @@ public class ExhaustPops : Script
             enabled = !enabled;
             GTA.UI.Screen.ShowSubtitle(vi ? (enabled ? "Nổ pô: BẬT" : "Nổ pô: TẮT") : (enabled ? "Exhaust pops: ON" : "Exhaust pops: OFF"), 1500);
             return;
-        }
-        if (!menuOpen) return;
-        switch (e.KeyCode)
-        {
-            case Keys.Down: sel = (sel + 1) % ItemCount; break;
-            case Keys.Up: sel = (sel + ItemCount - 1) % ItemCount; break;
-            case Keys.Left: Change(-1); break;
-            case Keys.Right:
-            case Keys.Enter: Change(+1); break;
-            case Keys.Back:
-            case Keys.Escape: menuOpen = false; break;
         }
     }
 
@@ -143,7 +172,7 @@ public class ExhaustPops : Script
             bigFlame = s.GetValue("Effect", "BigFlame", false);
             soundIndex = s.GetValue("Sound", "PopIndex", -1);
             cruisePops = s.GetValue("Main", "CruisePops", false);
-            flameFx = (int)Clamp(s.GetValue("Effect", "FlameFx", 0), 0, 2);
+            flameFx = (int)Clamp(s.GetValue("Effect", "FlameFx", 0), 0, Effects.Length - 1);
             volleyMode = (int)Clamp(s.GetValue("Main", "VolleyMode", 0), 0, 3);
             glow = s.GetValue("Effect", "Glow", false);
             cruiseStyle = (int)Clamp(s.GetValue("Main", "CruiseStyle", 0), 0, 4);
@@ -328,8 +357,9 @@ public class ExhaustPops : Script
     // ------------------------------------------------------------------ main loop
     void OnTick(object sender, EventArgs e)
     {
-        HandleMenu();
-        if (menuOpen) DrawMenu();
+        pool.Process();
+        if (jetHandles.Count > 0 && (!enabled || Game.GameTime >= jetsUntil ||
+            Game.Player.Character.CurrentVehicle?.Handle != jetVehicle)) StopJets();
 
         if (!enabled) return;
         Ped p = Game.Player.Character;
@@ -434,11 +464,17 @@ public class ExhaustPops : Script
 
     void Flames(Vehicle v)
     {
-        if (!fxLoaded)
+        StopJets();
+        var effect = Effects[flameFx];
+        if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, effect.Asset))
         {
-            Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
-            if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core")) return;
-            fxLoaded = true;
+            Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, effect.Asset);
+            effect = Effects[0];
+            if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, effect.Asset))
+            {
+                Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, effect.Asset);
+                return;
+            }
         }
         glowOffs.Clear();
         string[] bones = { "exhaust", "exhaust_2", "exhaust_3", "exhaust_4", "exhaust_5", "exhaust_6", "exhaust_7", "exhaust_8" };
@@ -450,7 +486,7 @@ public class ExhaustPops : Script
             any = true;
             Vector3 world = Function.Call<Vector3>(Hash.GET_WORLD_POSITION_OF_ENTITY_BONE, v.Handle, idx);
             Vector3 off = v.GetPositionOffset(world);
-            Burst(v, off);
+            Burst(v, off, effect);
         }
         if (!any)
         {
@@ -461,7 +497,7 @@ public class ExhaustPops : Script
                 OutputArgument mx = new OutputArgument();
                 Function.Call(Hash.GET_MODEL_DIMENSIONS, (int)v.Model.Hash, mn, mx);
                 Vector3 min = mn.GetResult<Vector3>();
-                Burst(v, new Vector3(0f, min.Y, min.Z + 0.35f));
+                Burst(v, new Vector3(0f, min.Y, min.Z + 0.35f), effect);
             }
             catch { }
         }
@@ -480,15 +516,21 @@ public class ExhaustPops : Script
     // 0 default, 1-7 fixed colours, 8 rainbow, 9 random each pop
     const int ColorModes = 10;
 
-    void Burst(Vehicle v, Vector3 off)
+    void StopJets()
+    {
+        foreach (int handle in jetHandles) Function.Call(Hash.STOP_PARTICLE_FX_LOOPED, handle, false);
+        jetHandles.Clear();
+    }
+
+    void Burst(Vehicle v, Vector3 off, ExhaustEffect effect)
     {
         float sc = bigFlame ? flameScale * 1.5f : flameScale;
         glowOffs.Add(off);
         glowHandle = v.Handle;
         glowUntil = Game.GameTime + 100;
-        for (int i = 0; i < flameBursts; i++)
+        for (int i = 0; i < (effect.Duration > 0 ? 1 : flameBursts); i++)
         {
-            Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
+            Function.Call(Hash.USE_PARTICLE_FX_ASSET, effect.Asset);
             if (colorMode > 0)
             {
                 float r, g, b;
@@ -496,10 +538,27 @@ public class ExhaustPops : Script
                 else if (colorMode == 8) Rainbow(Game.GameTime / 400.0 + i * 0.3, out r, out g, out b);
                 else { float[] c = Palette[rng.Next(Palette.Length)]; r = c[0]; g = c[1]; b = c[2]; }
                 glowR = r; glowG = g; glowB = b;
-                Function.Call(Hash.SET_PARTICLE_FX_NON_LOOPED_COLOUR, r, g, b);
+                if (effect.Duration == 0) Function.Call(Hash.SET_PARTICLE_FX_NON_LOOPED_COLOUR, r, g, b);
+            }
+            if (effect.Duration > 0)
+            {
+                int handle = Function.Call<int>(Hash.START_PARTICLE_FX_LOOPED_ON_ENTITY,
+                    effect.Name, v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
+                if (handle != 0)
+                {
+                    jetHandles.Add(handle);
+                    jetVehicle = v.Handle;
+                    jetsUntil = Game.GameTime + effect.Duration;
+                    if (colorMode > 0) Function.Call(Hash.SET_PARTICLE_FX_LOOPED_COLOUR, handle, glowR, glowG, glowB, false);
+                    continue;
+                }
+                Function.Call(Hash.REQUEST_NAMED_PTFX_ASSET, "core");
+                if (!Function.Call<bool>(Hash.HAS_NAMED_PTFX_ASSET_LOADED, "core")) return;
+                Function.Call(Hash.USE_PARTICLE_FX_ASSET, "core");
+                effect = Effects[0];
             }
             Function.Call(Hash.START_PARTICLE_FX_NON_LOOPED_ON_ENTITY,
-                FxNames[flameFx], v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
+                effect.Name, v.Handle, off.X, off.Y, off.Z, 0f, 0f, rotZ, sc, false, false, false);
         }
     }
 
@@ -524,30 +583,13 @@ public class ExhaustPops : Script
     }
 
     // ------------------------------------------------------------------ menu
-    bool JustPressed(int control)
+    void Say(string message) { GTA.UI.Screen.ShowSubtitle(message, 2000); }
+    void RefreshMenu()
     {
-        return Function.Call<bool>(Hash.IS_DISABLED_CONTROL_JUST_PRESSED, 0, control);
+        for (int i = 0; i < rows.Count; i++) rows[i].Title = Label(i);
     }
 
-    void Say(string s) { status = s; statusUntil = Game.GameTime + 2000; }
-
-    void HandleMenu()
-    {
-        if (!menuOpen) return;
-
-        // block game actions that share the D-pad / face buttons while the menu is open
-        int[] block = { 172, 173, 174, 175, 176, 177, 24, 25, 22, 23, 51, 52, 85, 99, 100 };
-        foreach (int c in block)
-            Function.Call(Hash.DISABLE_CONTROL_ACTION, 0, c, true);
-
-        if (JustPressed(173)) sel = (sel + 1) % ItemCount;          // D-pad down
-        else if (JustPressed(172)) sel = (sel + ItemCount - 1) % ItemCount; // D-pad up
-        else if (JustPressed(174)) Change(-1);                      // D-pad left
-        else if (JustPressed(175) || JustPressed(176)) Change(+1);  // D-pad right / A
-        else if (JustPressed(177)) menuOpen = false;                // B
-    }
-
-    void Change(int d)
+    void Change(int sel, int d)
     {
         switch (sel)
         {
@@ -598,12 +640,13 @@ public class ExhaustPops : Script
                 }
                 break;
             case 19: cruiseStyle = (cruiseStyle + d + 5) % 5; break;
-            case 20: flameFx = (flameFx + d + 3) % 3; break;
+            case 20: flameFx = (flameFx + d + Effects.Length) % Effects.Length; break;
             case 21: volleyMode = (volleyMode + d + 4) % 4; break;
             case 22:
                 SaveConfig();
                 break;
         }
+        RefreshMenu();
     }
 
     static float Clamp(float v, float lo, float hi) { return v < lo ? lo : (v > hi ? hi : v); }
@@ -642,9 +685,7 @@ public class ExhaustPops : Script
                 string[] ve = { "OFF", "every 3-4 s", "every 6-7 s", "every 3-7 s" };
                 return (vi ? "Nổ từng đợt: " : "Volley pops: ") + (vi ? vv[volleyMode] : ve[volleyMode]);
             case 20:
-                string[] fv = { "Mặc định (veh_backfire)", "Thử: veh_nitrous", "Thử: exp_grd_flare" };
-                string[] fe = { "Default (veh_backfire)", "Test: veh_nitrous", "Test: exp_grd_flare" };
-                return (vi ? "Hiệu ứng lửa: " : "Flame effect: ") + (vi ? fv[flameFx] : fe[flameFx]);
+                return (vi ? "Lửa pô: " : "Flame: ") + Effects[flameFx].Name;
             case 19:
                 string[] sv = { "Liên tục", "Nhịp đều", "Chùm 3 tiếng rồi nghỉ", "Lách tách (ngẫu nhiên)", "Theo ga" };
                 string[] se = { "Continuous", "Steady beat", "Bursts of 3", "Crackle (random)", "Follow throttle" };
@@ -654,34 +695,4 @@ public class ExhaustPops : Script
         }
     }
 
-    void DrawMenu()
-    {
-        float x = 0.22f, w = 0.36f, y0 = 0.06f, rowH = 0.036f;
-        Rect(x, y0 + (ItemCount + 1) * rowH / 2f - rowH / 2f, w, (ItemCount + 2) * rowH, 0, 0, 0, 170);
-        Text((vi ? "NỔ PÔ" : "EXHAUST POPS") + "  -  Dyza16", x - w / 2f + 0.01f, y0 - 0.012f, 0.5f, 255, 255, 255);
-        for (int i = 0; i < ItemCount; i++)
-        {
-            float cy = y0 + (i + 1) * rowH;
-            if (i == sel) Rect(x, cy + 0.015f, w - 0.01f, rowH - 0.004f, 255, 160, 0, 200);
-            Text(Label(i), x - w / 2f + 0.012f, cy, 0.38f, 255, 255, 255);
-        }
-        string hint = Game.GameTime < statusUntil ? status : (vi ? "Mũi tên/D-pad: chọn, đổi   Enter/A: đổi   Back/B: đóng" : "Arrows/D-pad: move, change   Enter/A: change   Back/B: close");
-        Text(hint, x - w / 2f + 0.012f, y0 + (ItemCount + 1) * rowH, 0.32f, 200, 200, 200);
-    }
-
-    void Rect(float cx, float cy, float w, float h, int r, int g, int b, int a)
-    {
-        Function.Call(Hash.DRAW_RECT, cx, cy, w, h, r, g, b, a);
-    }
-
-    void Text(string s, float x, float y, float scale, int r, int g, int b)
-    {
-        Function.Call(Hash.SET_TEXT_FONT, 4);
-        Function.Call(Hash.SET_TEXT_SCALE, scale, scale);
-        Function.Call(Hash.SET_TEXT_COLOUR, r, g, b, 255);
-        Function.Call(Hash.SET_TEXT_OUTLINE);
-        Function.Call(Hash.BEGIN_TEXT_COMMAND_DISPLAY_TEXT, "STRING");
-        Function.Call(Hash.ADD_TEXT_COMPONENT_SUBSTRING_PLAYER_NAME, s);
-        Function.Call(Hash.END_TEXT_COMMAND_DISPLAY_TEXT, x, y, 0);
-    }
 }
